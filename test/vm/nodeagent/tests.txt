@@ -1,0 +1,2 @@
+# binary in bin/, its -test.timeout in seconds, and an optional -test.run pattern
+e2e.test 600 ^TestNodeAgent

@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: web
+  namespace: shop
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/shop-web
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: shop
+spec:
+  serviceAccountName: web
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 2000
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do cat /run/secrets/shop/db.json; sleep 300; done"]
+      volumeMounts:
+        - name: secrets
+          mountPath: /run/secrets/shop
+          readOnly: true
+  volumes:
+    - name: secrets
+      csi:
+        driver: secrets.kanebitsu
+        readOnly: true
+        volumeAttributes:
+          region: us-east-1
+          fileMode: "0440"
+          secrets: |
+            [
+              {"id": "prod/shop/db", "file": "db.json"},
+              {"id": "arn:aws:secretsmanager:us-west-2:111122223333:secret:prod/shop/api-AbCdEf", "region": "us-west-2", "file": "api-key"}
+            ]

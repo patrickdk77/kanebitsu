@@ -1,0 +1,22 @@
+# KMS plugins and admin CLIs usually run outside the cluster, so change the
+# type to LoadBalancer or NodePort, or put a TCP passthrough in front, to
+# reach the webhook from them. Clients must reach the webhook's own TLS
+# listener, because it holds the ML-DSA certificate and returns the ML-KEM
+# secret over that link. A held request sends nothing for up to hold (10m by
+# default), so anything in the path needs an idle timeout longer than that.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kanebitsu-webhook
+  namespace: kanebitsu
+  labels:
+    app.kubernetes.io/name: kanebitsu-webhook
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: kanebitsu-webhook
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+      protocol: TCP

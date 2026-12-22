@@ -1,0 +1,6 @@
+/dist/
+/bin/
+/.work/
+/test/vm/bin/
+/test/vm/*/bin/
+/test/vm/*/out/

@@ -1,0 +1,11 @@
+.git
+.work
+bin
+build
+deploy
+dist
+docs
+test
+*.md
+**/*_test.go
+**/testdata

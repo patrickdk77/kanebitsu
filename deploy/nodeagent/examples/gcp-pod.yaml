@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reports
+  namespace: shop
+  annotations:
+    iam.gke.io/gcp-service-account: shop-reports@example-project.iam.gserviceaccount.com
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: reports
+  namespace: shop
+spec:
+  serviceAccountName: reports
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 2000
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do cat /run/secrets/shop/warehouse-password; sleep 300; done"]
+      volumeMounts:
+        - name: secrets
+          mountPath: /run/secrets/shop
+          readOnly: true
+  volumes:
+    - name: secrets
+      csi:
+        driver: secrets.kanebitsu
+        readOnly: true
+        volumeAttributes:
+          secrets: |
+            [
+              {"provider": "gcp", "id": "projects/example-project/secrets/warehouse-password", "file": "warehouse-password"},
+              {"provider": "gcp", "id": "projects/example-project/secrets/report-signing-key/versions/3", "file": "signing-key"}
+            ]

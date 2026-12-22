@@ -1,0 +1,15 @@
+go 1.27.0
+
+use (
+	./api
+	./cli
+	./e2e
+	./keyring
+	./kmsplugin
+	./nodeagent
+	./nodeagent/source
+	./pqtls
+	./slots/soft
+	./slots/tpm
+	./webhook
+)

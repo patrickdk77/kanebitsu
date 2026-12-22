@@ -1,0 +1,27 @@
+# Merge these fields into /etc/kubernetes/manifests/kube-apiserver.yaml.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-apiserver
+  namespace: kube-system
+spec:
+  containers:
+    - name: kube-apiserver
+      command:
+        - kube-apiserver
+        - --encryption-provider-config=/etc/kubernetes/enc/encryption-config.yaml
+      volumeMounts:
+        - name: kanebitsu-kms
+          mountPath: /var/run/kmsplugin
+        - name: encryption-config
+          mountPath: /etc/kubernetes/enc
+          readOnly: true
+  volumes:
+    - name: kanebitsu-kms
+      hostPath:
+        path: /var/run/kmsplugin
+        type: DirectoryOrCreate
+    - name: encryption-config
+      hostPath:
+        path: /etc/kubernetes/enc
+        type: DirectoryOrCreate

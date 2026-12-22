@@ -1,0 +1,28 @@
+[Unit]
+Description=kanebitsu KMS v2 plugin
+Wants=network-online.target
+After=network-online.target
+Before=kubelet.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/kanebitsu-kms --config /etc/kanebitsu/kms.yaml
+Restart=always
+RestartSec=2s
+LimitCORE=0
+LimitMEMLOCK=infinity
+UMask=0077
+StateDirectory=kanebitsu
+StateDirectoryMode=0700
+RuntimeDirectory=kanebitsu kmsplugin
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

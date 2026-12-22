@@ -1,0 +1,79 @@
+cluster: prod-east
+node: m1
+stateDir: /var/lib/kanebitsu
+kmsSocket: /var/run/kmsplugin/kanebitsu.sock
+kmsAllowUIDs: [0]
+adminSocket: /run/kanebitsu/admin.sock
+
+peerListen: ":7443"
+# ML-DSA certificate with serverAuth and clientAuth from the master CA, made with
+#   kanebitsu pki issue --ca MASTER_CA_DIR --cn m1 --dns m1.example \
+#     --server --client --out /etc/kanebitsu/tls
+# tls.ca must hold both the master CA (peers) and the admin CA (admins):
+#   cat MASTER_CA_DIR/ca.crt ADMIN_CA_DIR/ca.crt > /etc/kanebitsu/tls/ca.crt
+# The plugin refuses peers and admins whose certificates are not ML-DSA.
+tls:
+  cert: /etc/kanebitsu/tls/tls.crt
+  key: /etc/kanebitsu/tls/tls.key
+  ca: /etc/kanebitsu/tls/ca.crt
+peers:
+  - https://m2.example:7443
+  - https://m3.example:7443
+adminNames: [alice, bob]
+peerNames: [m1, m2, m3]
+
+bootstrapSigners:
+  threshold: 2
+  keys:
+    - id: alice
+      type: mldsa
+      alg: ML-DSA-65
+      public: REPLACE_WITH_BASE64_ML_DSA_65_PUBLIC_KEY
+    - id: bob
+      type: mldsa
+      alg: ML-DSA-65
+      public: REPLACE_WITH_BASE64_ML_DSA_65_PUBLIC_KEY_2
+    - id: ops-kms
+      type: awskms
+      public: REPLACE_WITH_BASE64_DER_SPKI
+      keyArn: arn:aws:kms:us-east-1:111122223333:key/abcd
+      alg: ML_DSA_SHAKE_256
+
+unlockOrder: [tpm, awskms, tang, age, password]
+
+tpm:
+  device: /dev/tpmrm0
+  pcrs: [7]
+  nvIndex: 0x01805357
+generationStore: file
+
+awskms:
+  region: us-east-1
+
+# Each cloud section below turns that slot type on. Leave it out on nodes
+# without credentials for that cloud, and add gcpkms or azurekv to
+# unlockOrder to use it for automatic unlock.
+# gcpkms:
+#   credentialsFile: /etc/kanebitsu/gcp-wif.json
+# azurekv:
+#   tenantId: 00000000-0000-0000-0000-000000000000
+#   clientId: 00000000-0000-0000-0000-000000000000
+#   federatedTokenFile: /etc/kanebitsu/azure-token
+
+# servers holds the TLS settings for each webhook or Tang server, matched by
+# scheme, host and port. With ca or serverCertSHA256 the server must have an
+# ML-DSA certificate. cert and key are this node's ML-DSA client certificate
+# for mTLS. A server without an entry is checked against the system roots
+# and may have a classical certificate. With caFile set, a server without an
+# entry is checked against caFile instead and must have an ML-DSA
+# certificate, as with ca. wait must be longer than the webhook's hold
+# (10m by default), so the webhook answers before the plugin gives up.
+tang:
+  wait: 11m
+  caFile: /etc/kanebitsu/tls/webhook-ca.crt
+  # servers:
+  #   - url: https://unlock.example:8443
+  #     ca: /etc/kanebitsu/tls/webhook-ca.crt
+  #     serverCertSHA256: REPLACE_WITH_64_HEX_SHA256_OF_THE_WEBHOOK_CERT_DER
+  #     cert: /etc/kanebitsu/tls/tls.crt
+  #     key: /etc/kanebitsu/tls/tls.key

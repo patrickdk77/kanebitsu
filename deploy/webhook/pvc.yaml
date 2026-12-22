@@ -1,0 +1,23 @@
+# The webhook's state: the Tang signing and exchange keys and the ML-KEM key
+# in keys/, and the generation file. The webhook creates the keys on its
+# first start. Losing this volume breaks every tang slot bound to those keys:
+# a new volume gets new keys, and no slot wrapped to the old ones can unlock
+# again. Back keys/ up. A copy of it plus a copy of the keyring opens a tang
+# slot without any approval, so guard the backup.
+#
+# A dynamically provisioned volume follows its StorageClass's reclaimPolicy,
+# which defaults to Delete, so deleting this claim deletes the keys. Set the
+# bound PersistentVolume's reclaimPolicy to Retain.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kanebitsu-webhook-state
+  namespace: kanebitsu
+  labels:
+    app.kubernetes.io/name: kanebitsu-webhook
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

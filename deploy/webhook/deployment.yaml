@@ -1,0 +1,115 @@
+# Apply with envsubst:
+#   envsubst '$KANEBITSU_IMAGE_REPO $KANEBITSU_IMAGE_TAG' < deployment.yaml | kubectl apply -f -
+# KANEBITSU_IMAGE_REPO is the registry path `make images` tagged the image
+# with, for example registry.example/kanebitsu. KANEBITSU_IMAGE_TAG is the
+# image tag, latest unless you pushed another.
+#
+# The pod mounts two Secrets, and both hold ML-DSA certificates from
+# `kanebitsu pki ca` and `kanebitsu pki issue`. cert-manager cannot issue
+# ML-DSA certificates yet. docs/webhook-deploy.md has the commands.
+# kanebitsu-webhook-tls holds tls.crt and tls.key from `pki issue --server`,
+# with a --dns or --ip entry for every host that clients put in webhook URLs
+# and tang slots, and ca.crt, the CA that signs admin client certificates.
+# kanebitsu-webhook-chain-tls holds tls.crt and tls.key from `pki issue
+# --client`, whose CN every master lists in peerNames, and ca.crt, the CA
+# that signed the masters' peerListen certificates.
+#
+# The Deployment runs one replica because the webhook keeps pending entries
+# and challenge nonces in memory. A second replica would answer 404 to
+# approvals and 403 to nonces that the other one issued. The Recreate
+# strategy stops the old pod before the new one starts, so two pods never
+# share the key volume.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kanebitsu-webhook
+  namespace: kanebitsu
+  labels:
+    app.kubernetes.io/name: kanebitsu-webhook
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kanebitsu-webhook
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kanebitsu-webhook
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kanebitsu-webhook
+          image: ${KANEBITSU_IMAGE_REPO}/kanebitsu-webhook:${KANEBITSU_IMAGE_TAG}
+          args:
+            - -config=/etc/kanebitsu/webhook.yaml
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          # GET /adv is the Tang advertisement, served from memory without a
+          # client certificate under clientAuth none or admin. The listener
+          # takes TLS 1.3 with hybrid ML-KEM key exchange and an ML-DSA
+          # certificate only, so the kubelet's Go must offer ML-DSA signature
+          # schemes, as Go 1.27 does. With an older kubelet or clientAuth all,
+          # the probes stay tcpSocket. An httpGet probe on /adv over HTTPS works
+          # only when the kubelet's Go offers ML-DSA, so it is not the default.
+          readinessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kanebitsu
+              readOnly: true
+            - name: tls
+              mountPath: /etc/kanebitsu-webhook/tls
+              readOnly: true
+            - name: chain-tls
+              mountPath: /etc/kanebitsu-webhook/chain
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/kanebitsu-webhook
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: config
+          configMap:
+            name: kanebitsu-webhook-config
+        - name: tls
+          secret:
+            secretName: kanebitsu-webhook-tls
+            defaultMode: 0440
+        - name: chain-tls
+          secret:
+            secretName: kanebitsu-webhook-chain-tls
+            defaultMode: 0440
+        - name: state
+          persistentVolumeClaim:
+            claimName: kanebitsu-webhook-state

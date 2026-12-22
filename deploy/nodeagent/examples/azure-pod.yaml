@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: billing
+  namespace: shop
+  annotations:
+    azure.workload.identity/client-id: 00000000-0000-0000-0000-000000000001
+    azure.workload.identity/tenant-id: 00000000-0000-0000-0000-000000000002
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: billing
+  namespace: shop
+spec:
+  serviceAccountName: billing
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 2000
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do cat /run/secrets/shop/payment-api-key; sleep 300; done"]
+      volumeMounts:
+        - name: secrets
+          mountPath: /run/secrets/shop
+          readOnly: true
+  volumes:
+    - name: secrets
+      csi:
+        driver: secrets.kanebitsu
+        readOnly: true
+        volumeAttributes:
+          fileMode: "0440"
+          secrets: |
+            [
+              {"provider": "azure", "id": "https://example-vault.vault.azure.net/secrets/payment-api-key", "file": "payment-api-key"}
+            ]

@@ -1,0 +1,51 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kanebitsu-node
+  namespace: kanebitsu
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kanebitsu-node
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kanebitsu-node
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kanebitsu-node
+subjects:
+  - kind: ServiceAccount
+    name: kanebitsu-node
+    namespace: kanebitsu
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kanebitsu-node-peers
+  namespace: kanebitsu
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kanebitsu-node-peers
+  namespace: kanebitsu
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kanebitsu-node-peers
+subjects:
+  - kind: ServiceAccount
+    name: kanebitsu-node
+    namespace: kanebitsu

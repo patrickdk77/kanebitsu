@@ -1,0 +1,4 @@
+# binary in bin/, its -test.timeout in seconds, and an optional -test.run pattern
+driver.test 180
+fanotify.test 120
+tpm.test 300

@@ -1,0 +1,99 @@
+# The webhook reads this file at start, so restart the pod after a change:
+#   kubectl -n kanebitsu rollout restart deployment/kanebitsu-webhook
+# Unknown keys are an error. Every key the webhook reads is listed below.
+# Replace each REPLACE_WITH_ value and the example master URLs before applying.
+# docs/webhook.md describes each key.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kanebitsu-webhook-config
+  namespace: kanebitsu
+  labels:
+    app.kubernetes.io/name: kanebitsu-webhook
+data:
+  webhook.yaml: |
+    # The cluster value from every master's kms.yaml. The webhook refuses a
+    # chain whose records name any other cluster.
+    cluster: REPLACE_WITH_CLUSTER_NAME
+
+    # The Service and both probes point at this port.
+    listen: ":8443"
+
+    # ML-DSA server certificate and key from the Secret kanebitsu-webhook-tls.
+    # ca is the CA for client certificates. clientAuth admin requires a client
+    # certificate from it on /v1/pending and /v1/approve only. all requires
+    # one on every endpoint, which locks out stock clevis. The tcpSocket
+    # probes in deployment.yaml still pass. none checks no client
+    # certificates and needs both name lists empty.
+    # adminNames are the client certificate CNs allowed on /v1/pending and
+    # /v1/approve, one per admin. admin and all need at least one.
+    # clientNames are the CNs, besides adminNames, allowed on every other
+    # endpoint under all: the KMS plugins' tang.servers client certificates.
+    # all needs at least one, and admin needs the list empty.
+    tls:
+      cert: /etc/kanebitsu-webhook/tls/tls.crt
+      key: /etc/kanebitsu-webhook/tls/tls.key
+      ca: /etc/kanebitsu-webhook/tls/ca.crt
+      clientAuth: admin
+      adminNames: [alice, bob]
+      clientNames: []
+
+    # Both live on the PersistentVolumeClaim kanebitsu-webhook-state.
+    # keyDir holds the Tang and ML-KEM keys. generationFile holds the newest
+    # verified generation and that record's SHA-256, which catch a
+    # rolled-back or forked chain.
+    keyDir: /var/lib/kanebitsu-webhook/keys
+    generationFile: /var/lib/kanebitsu-webhook/generation
+
+    # Set exactly one of file and masters. With masters the webhook fetches
+    # GET /v1/chain from each KMS plugin's peerListen over mTLS, using the
+    # client certificate from the Secret kanebitsu-webhook-chain-tls. Each
+    # master lists that certificate's CN in peerNames.
+    chain:
+      file: ""
+      masters:
+        - https://m1.example:7443
+        - https://m2.example:7443
+        - https://m3.example:7443
+      tls:
+        cert: /etc/kanebitsu-webhook/chain/tls.crt
+        key: /etc/kanebitsu-webhook/chain/tls.key
+        ca: /etc/kanebitsu-webhook/chain/ca.crt
+
+    # The same signer set as bootstrapSigners in every master's kms.yaml.
+    # Record 1 of the chain must carry threshold signatures from it.
+    # `kanebitsu signer pubkey` prints one entry. An mldsa entry needs
+    # alg: ML-DSA-65, and the webhook does not start with a bad entry.
+    bootstrapSigners:
+      threshold: 2
+      keys:
+        - id: alice
+          type: mldsa
+          alg: ML-DSA-65
+          public: REPLACE_WITH_BASE64_ML_DSA_65_PUBLIC_KEY
+        - id: bob
+          type: mldsa
+          alg: ML-DSA-65
+          public: REPLACE_WITH_BASE64_ML_DSA_65_PUBLIC_KEY_2
+
+    # manual holds each verified request until admins approve or deny it.
+    # auto answers verified requests at once.
+    approval: manual
+
+    # required refuses recovery requests without a valid TPM attestation.
+    # optional lets unattested requests through, which stock clevis needs.
+    attest: required
+
+    # How long a request waits for a decision. The KMS plugin's tang.wait
+    # and any load balancer's idle timeout must be longer.
+    hold: 10m
+
+    # argv of a command run once per new pending entry. Empty turns it off.
+    # The image has no shell, so the command must be a binary in the image or
+    # on a mounted volume. The root filesystem is read-only.
+    notify: []
+
+    # PCR index mapped to the hex SHA-256 value it must hold in every quote,
+    # for every node. List only PCRs the plugins quote through tpm.pcrs.
+    # Example: {7: 3d458cfe55cc03ea1f443f1562beec8df51c75e14a9fcf9a7234a13f198e7969}
+    expectedPCRs: {}

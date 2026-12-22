@@ -1,0 +1,31 @@
+# A cluster keeps only the token audiences it uses: sts.amazonaws.com for AWS,
+# api://AzureADTokenExchange for Azure, and the workload identity provider
+# audience for GCP. Delete the others, and never leave an audience empty. The
+# apiserver accepts an empty one, and kubelet then hands the agent a token for
+# the Kubernetes API itself for every pod. For GCP, substitute
+# GCP_WORKLOAD_IDENTITY_AUDIENCE before applying, for example:
+#   export GCP_WORKLOAD_IDENTITY_AUDIENCE=//iam.googleapis.com/projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER
+#   envsubst '$GCP_WORKLOAD_IDENTITY_AUDIENCE' < csidriver.yaml | kubectl apply -f -
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: secrets.kanebitsu
+spec:
+  attachRequired: false
+  # Keep this true. Without it the agent refuses every publish.
+  podInfoOnMount: true
+  volumeLifecycleModes:
+    - Ephemeral
+  tokenRequests:
+    - audience: sts.amazonaws.com
+      expirationSeconds: 3600
+    - audience: api://AzureADTokenExchange
+      expirationSeconds: 3600
+    - audience: ${GCP_WORKLOAD_IDENTITY_AUDIENCE}
+      expirationSeconds: 3600
+  # Kubelet sends the tokens in the NodePublishVolume secrets instead of the
+  # volume context, which can end up in logs. The agent reads either. On an
+  # apiserver that does not know this field, delete the line.
+  serviceAccountTokenInSecrets: true
+  requiresRepublish: true
+  fsGroupPolicy: File
