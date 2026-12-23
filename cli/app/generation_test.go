@@ -43,11 +43,7 @@ func TestRecordVerifyKeepsGenerations(t *testing.T) {
 	dir := filepath.Join(filepath.Dir(DefaultConfigPath()), "generations")
 	stored := func(name string) string {
 		t.Helper()
-		b, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
+		return string(readTestFile(t, filepath.Join(dir, name)))
 	}
 
 	if r := verify(master.url, "--bootstrap-signers", bootstrap); r.code != 0 || !strings.Contains(r.out, "generation 2") {
@@ -108,14 +104,18 @@ func TestRecordVerifyKeepsGenerations(t *testing.T) {
 	}
 
 	other := filepath.Join(t.TempDir(), "other")
-	os.Mkdir(other, 0o700)
-	os.WriteFile(filepath.Join(other, "cli.yaml"), nil, 0o600)
+	if ferr := os.Mkdir(other, 0o700); ferr != nil {
+		t.Fatal(ferr)
+	}
+	if ferr := os.WriteFile(filepath.Join(other, "cli.yaml"), nil, 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	master.setChain(g1)
 	if r := verify(master.url, "--config", filepath.Join(other, "cli.yaml"), "--bootstrap-signers", bootstrap); r.code != 0 {
 		t.Fatalf("another config dir: %d %s %s", r.code, r.out, r.err)
 	}
-	if b, err := os.ReadFile(filepath.Join(other, "generations", "prod")); err != nil || string(b) != genLine(1, g1) {
-		t.Fatalf("generation file next to --config: %q %v", b, err)
+	if b := readTestFile(t, filepath.Join(other, "generations", "prod")); string(b) != genLine(1, g1) {
+		t.Fatalf("generation file next to --config: %q", b)
 	}
 }
 
@@ -149,11 +149,7 @@ func TestGenerationFileRefusesForks(t *testing.T) {
 	path := filepath.Join(filepath.Dir(DefaultConfigPath()), "generations", "prod")
 	stored := func() string {
 		t.Helper()
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
+		return string(readTestFile(t, path))
 	}
 	verify := func() result { return runCLI(t, Deps{}, "--master", master.url, "record", "verify") }
 	forkedAt := func(gen int) string {
@@ -202,7 +198,9 @@ func TestGenerationFileRefusesForks(t *testing.T) {
 		t.Fatalf("a fork after adopting a file without a hash: %d %s", r.code, r.err)
 	}
 	for _, bad := range []string{"", "x\n", "3 nothex\n", "3 " + strings.Repeat("a", 64) + " more\n"} {
-		os.WriteFile(path, []byte(bad), 0o600)
+		if ferr := os.WriteFile(path, []byte(bad), 0o600); ferr != nil {
+			t.Fatal(ferr)
+		}
 		if r := verify(); r.code == 0 || !strings.Contains(r.err, "generation file") {
 			t.Errorf("file %q: %d %s", bad, r.code, r.err)
 		}
@@ -211,16 +209,17 @@ func TestGenerationFileRefusesForks(t *testing.T) {
 
 func TestGenerationFileNames(t *testing.T) {
 	seen := map[string]string{}
-	for cluster, want := range map[string]string{
-		"prod":        "prod",
-		"eu-west_1.a": "eu-west_1.a",
-		"..":          "%2E.",
-		".hidden":     "%2Ehidden",
-		"a/b":         "a%2Fb",
-		"a%2Fb":       "a%252%46b",
-		"Prod":        "%50rod",
-		"prod ":       "prod%20",
+	for _, c := range []struct{ cluster, want string }{
+		{"prod", "prod"},
+		{"eu-west_1.a", "eu-west_1.a"},
+		{"..", "%2E."},
+		{".hidden", "%2Ehidden"},
+		{"a/b", "a%2Fb"},
+		{"a%2Fb", "a%252%46b"},
+		{"Prod", "%50rod"},
+		{"prod ", "prod%20"},
 	} {
+		cluster, want := c.cluster, c.want
 		got := generationFileName(cluster)
 		if got != want {
 			t.Errorf("%q: %q, want %q", cluster, got, want)

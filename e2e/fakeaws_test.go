@@ -70,6 +70,7 @@ type fakeAWS struct {
 	srv      *http.Server
 	ln       *chanListener
 	proxies  []net.Listener
+	conns    sync.WaitGroup
 	tlsCert  tls.Certificate
 	stsHost  string
 	smHost   string
@@ -98,12 +99,21 @@ func newFakeAWS(t *testing.T, region string, cert tls.Certificate, review func(s
 			return ctx
 		},
 	}
-	go f.srv.ServeTLS(f.ln, "", "")
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- f.srv.ServeTLS(f.ln, "", "") }()
 	t.Cleanup(func() {
-		f.srv.Close()
-		for _, l := range f.proxies {
-			l.Close()
+		if cerr := f.srv.Close(); cerr != nil {
+			t.Error(cerr)
 		}
+		if serr := <-serveErr; !errors.Is(serr, http.ErrServerClosed) {
+			t.Error(serr)
+		}
+		for _, l := range f.proxies {
+			if cerr := l.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}
+		f.conns.Wait()
 	})
 	return f
 }
@@ -143,49 +153,62 @@ func (l *chanListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0
 // proxy starts a CONNECT proxy for one agent. It only tunnels to the STS and
 // Secrets Manager hosts of the test region and refuses everything else.
 func (f *fakeAWS) proxy(agent string) string {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(f.t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	f.proxies = append(f.proxies, ln)
-	go func() {
+	f.conns.Go(func() {
 		for {
-			c, err := ln.Accept()
-			if err != nil {
+			c, aerr := ln.Accept()
+			if aerr != nil {
 				return
 			}
-			go f.tunnel(agent, c)
+			f.conns.Go(func() { f.tunnel(agent, c) })
 		}
-	}()
+	})
 	return ln.Addr().String()
 }
 
 func (f *fakeAWS) tunnel(agent string, c net.Conn) {
 	br := bufio.NewReader(c)
-	c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	req, err := http.ReadRequest(br)
-	if err != nil {
-		c.Close()
+	if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		f.closeTunnel(c, err)
 		return
 	}
-	c.SetReadDeadline(time.Time{})
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		f.closeTunnel(c, nil)
+		return
+	}
+	if err = c.SetReadDeadline(time.Time{}); err != nil {
+		f.closeTunnel(c, err)
+		return
+	}
 	host := req.Host
 	if req.Method != http.MethodConnect || (host != f.stsHost+":443" && host != f.smHost+":443") {
 		f.mu.Lock()
 		f.refused = append(f.refused, agent+" "+req.Method+" "+host)
 		f.mu.Unlock()
-		io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-		c.Close()
+		_, err = io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+		f.closeTunnel(c, err)
 		return
 	}
-	if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-		c.Close()
+	if _, err = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		f.closeTunnel(c, nil)
 		return
 	}
 	select {
 	case f.ln.conns <- &taggedConn{Conn: c, r: br, agent: agent}:
 	case <-f.ln.done:
-		c.Close()
+		f.closeTunnel(c, nil)
+	}
+}
+
+func (f *fakeAWS) closeTunnel(c net.Conn, err error) {
+	if err = errors.Join(err, c.Close()); err != nil {
+		f.t.Error(err)
 	}
 }
 
@@ -243,7 +266,7 @@ func (f *fakeAWS) promote(name, id string) {
 	for _, v := range s.versions {
 		var st []string
 		for _, x := range v.stages {
-			if x != stagePrevious && !(v.id == id && x == stagePending) && x != stageCurrent {
+			if x != stagePrevious && (v.id != id || x != stagePending) && x != stageCurrent {
 				st = append(st, x)
 			}
 			if x == stageCurrent && v.id != id {
@@ -295,12 +318,12 @@ func (f *fakeAWS) snapshotCounts() map[callKey]int {
 func (f *fakeAWS) table() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var lines []string
+	lines := make([]string, 0, len(f.calls))
 	for k, v := range f.calls {
 		lines = append(lines, fmt.Sprintf("%-7s %-45s %-26s %-7s %d", k.Agent, k.Role, k.Action, k.Result, v))
 	}
 	sort.Strings(lines)
-	var hosts []string
+	hosts := make([]string, 0, len(f.hosts))
 	for h, n := range f.hosts {
 		hosts = append(hosts, fmt.Sprintf("%s=%d", h, n))
 	}
@@ -367,7 +390,9 @@ func (f *fakeAWS) serveSTS(w http.ResponseWriter, r *http.Request, agent string)
 	fail := func(code int, c, msg string) {
 		w.Header().Set("Content-Type", "text/xml")
 		w.WriteHeader(code)
-		xml.NewEncoder(w).Encode(stsError{Type: "Sender", Code: c, Message: msg, ReqID: "e2e"})
+		if jerr := xml.NewEncoder(w).Encode(stsError{Type: "Sender", Code: c, Message: msg, ReqID: "e2e"}); jerr != nil {
+			f.t.Error(jerr)
+		}
 	}
 	if err := r.ParseForm(); err != nil || r.Method != http.MethodPost {
 		fail(400, "InvalidRequest", "bad request")
@@ -408,7 +433,7 @@ func (f *fakeAWS) serveSTS(w http.ResponseWriter, r *http.Request, agent string)
 	f.record(agent, roleARN, action, "ok")
 	f.t.Logf("fake STS: %s granted %s session %s as %s", agent, roleARN, session, key)
 	w.Header().Set("Content-Type", "text/xml")
-	xml.NewEncoder(w).Encode(stsResponse{
+	if jerr := xml.NewEncoder(w).Encode(stsResponse{ //nolint:gosec // the fake STS answers in the STS format, which has SessionToken
 		Xmlns:        "https://sts.amazonaws.com/doc/2011-06-15/",
 		AccessKeyID:  key,
 		SecretKey:    "e2e-secret-" + key,
@@ -419,14 +444,18 @@ func (f *fakeAWS) serveSTS(w http.ResponseWriter, r *http.Request, agent string)
 		RoleArn:      strings.Replace(strings.Replace(roleARN, ":iam:", ":sts:", 1), ":role/", ":assumed-role/", 1) + "/" + session,
 		RoleID:       "AROAE2E:" + session,
 		ReqID:        "e2e",
-	})
+	}); jerr != nil {
+		f.t.Error(jerr)
+	}
 }
 
 func (f *fakeAWS) serveSM(w http.ResponseWriter, r *http.Request, agent string) {
 	fail := func(code int, typ, msg string) {
 		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 		w.WriteHeader(code)
-		json.NewEncoder(w).Encode(map[string]string{"__type": typ, "message": msg})
+		if jerr := json.NewEncoder(w).Encode(map[string]string{"__type": typ, "message": msg}); jerr != nil {
+			f.t.Error(jerr)
+		}
 	}
 	target := r.Header.Get("X-Amz-Target")
 	action, ok := strings.CutPrefix(target, "secretsmanager.")
@@ -495,7 +524,9 @@ func (f *fakeAWS) serveSM(w http.ResponseWriter, r *http.Request, agent string) 
 				stages[v.id] = v.stages
 			}
 		}
-		json.NewEncoder(w).Encode(map[string]any{"ARN": s.arn, "Name": s.name, "VersionIdsToStages": stages})
+		if jerr := json.NewEncoder(w).Encode(map[string]any{"ARN": s.arn, "Name": s.name, "VersionIdsToStages": stages}); jerr != nil {
+			f.t.Error(jerr)
+		}
 		return
 	}
 	stage := in.VersionStage
@@ -504,10 +535,12 @@ func (f *fakeAWS) serveSM(w http.ResponseWriter, r *http.Request, agent string) 
 	}
 	for _, v := range s.versions {
 		if (in.VersionID == "" || v.id == in.VersionID) && (stage == "" || contains(v.stages, stage)) {
-			json.NewEncoder(w).Encode(map[string]any{
+			if jerr := json.NewEncoder(w).Encode(map[string]any{
 				"ARN": s.arn, "Name": s.name, "VersionId": v.id, "SecretString": v.value,
 				"VersionStages": v.stages, "CreatedDate": float64(time.Now().Unix()),
-			})
+			}); jerr != nil {
+				f.t.Error(jerr)
+			}
 			return
 		}
 	}

@@ -3,7 +3,7 @@ package e2e
 import (
 	"bytes"
 	"fmt"
-	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -63,13 +63,13 @@ func TestTwoMastersWebhookRelay(t *testing.T) {
 	// Record 1 needs two of the three signers. A file with one signature
 	// is refused at push time.
 	rec := func(n int) string { return e.path(fmt.Sprintf("record-%d.json", n)) }
-	out := e.mustCLIAs(alice, "", "--master", m1.peerURL, "init", "--policy", "1 of [tpm:m1, age:"+e.ageX25519.recipient+"]",
+	out := e.mustCLIAs(alice, "", "--master", m1.peerURL, "init", "--policy", "1 of [tpm:m1, age:"+e.ageFirst.recipient+"]",
 		"--signers", signersFile, "--out", rec(1))
 	if !strings.Contains(out, "1 of 2 signatures") {
 		t.Fatalf("init --out: %q", out)
 	}
-	if out, err := e.cliAs(carol, "", "record", "push", rec(1), "--master", m1.peerURL); err == nil || !strings.Contains(out, "1 of 2 valid signatures") {
-		t.Fatalf("push with one signature: %v %q", err, out)
+	if cliOut, err := e.cliAs(carol, "", "record", "push", rec(1), "--master", m1.peerURL); err == nil || !strings.Contains(cliOut, "1 of 2 valid signatures") {
+		t.Fatalf("push with one signature: %v %q", err, cliOut)
 	}
 	if st := e.statusMust(m1); st.Generation != 0 {
 		t.Fatalf("a refused push changed m1: %+v", st)
@@ -166,8 +166,8 @@ func TestTwoMastersWebhookRelay(t *testing.T) {
 		t.Fatalf("after alice: %+v %v", p, ok)
 	}
 	stored := p.Approval
-	if out, err := e.cliAs(dave, "", "webhook", "approve", r1.ID); err == nil {
-		t.Fatalf("dave's approval went through: %q", out)
+	if cliOut, err := e.cliAs(dave, "", "webhook", "approve", r1.ID); err == nil {
+		t.Fatalf("dave's approval went through: %q", cliOut)
 	}
 	if p, ok := e.pendingEntry(r1.ID); !ok || !slices.Equal(p.Signers, []string{"alice"}) || !bytes.Equal(p.Approval, stored) {
 		t.Fatalf("after dave: %+v %v", p, ok)
@@ -175,8 +175,8 @@ func TestTwoMastersWebhookRelay(t *testing.T) {
 	if ks := e.keyOn(m1, k2); ks.Loaded {
 		t.Fatalf("key 2 loaded on m1 with one signature: %+v", ks)
 	}
-	if out, err := e.cliAs(carol, "", "key", "activate", k2, "--out", rec(5)); err == nil || !strings.Contains(out, "(m1)") || !strings.Contains(out, "(m2)") {
-		t.Fatalf("activate while key 2 is locked on both masters: %v %q", err, out)
+	if cliOut, err := e.cliAs(carol, "", "key", "activate", k2, "--out", rec(5)); err == nil || !strings.Contains(cliOut, "(m1)") || !strings.Contains(cliOut, "(m2)") {
+		t.Fatalf("activate while key 2 is locked on both masters: %v %q", err, cliOut)
 	}
 	e.mustCLIAs(bob, "", "webhook", "approve", r1.ID)
 	if _, ok := e.pendingEntry(r1.ID); ok {
@@ -198,8 +198,8 @@ func TestTwoMastersWebhookRelay(t *testing.T) {
 	t.Logf("RESULT key %s opened on m1 through one webhook request; alice relayed %s, dave was refused, bob made 2 of 3", k2, ageSlot)
 
 	// m1 alone has it loaded, so activation is still refused.
-	if out, err := e.cliAs(carol, "", "key", "activate", k2, "--out", rec(5)); err == nil || !strings.Contains(out, "(m2)") || strings.Contains(out, "(m1)") {
-		t.Fatalf("activate while key 2 is locked on m2: %v %q", err, out)
+	if cliOut, err := e.cliAs(carol, "", "key", "activate", k2, "--out", rec(5)); err == nil || !strings.Contains(cliOut, "(m2)") || strings.Contains(cliOut, "(m1)") {
+		t.Fatalf("activate while key 2 is locked on m2: %v %q", err, cliOut)
 	}
 
 	// m2's request: bob signs first without inputs, and carol's signature
@@ -334,15 +334,15 @@ func TestTwoMastersWebhookRelay(t *testing.T) {
 		t.Errorf("requests left pending at the end: %+v %v", list, err)
 	}
 	for _, m := range e.masters {
-		m.api.stop(t)
+		m.api.checkStop(t)
 	}
 	for _, m := range e.masters {
 		if err := m.kms.stop(t); err != nil {
 			t.Errorf("kanebitsu-kms on %s exit: %v; log tail:\n%s", m.name, err, m.kms.tail(20))
 		}
 	}
-	e.webhook.stop(t)
-	e.etcd.stop(t)
+	e.webhook.checkStop(t)
+	e.etcd.checkStop(t)
 	e.checkLogs("kanebitsu-kms-m1", "kanebitsu-kms-m2", "kanebitsu-webhook")
 }
 
@@ -355,7 +355,7 @@ func sameSet(a, b []string) bool {
 
 func readLog(t *testing.T, p string) string {
 	t.Helper()
-	b, err := os.ReadFile(p)
+	b, err := readIn(filepath.Dir(p), filepath.Base(p))
 	if err != nil {
 		t.Fatal(err)
 	}

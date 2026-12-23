@@ -228,9 +228,9 @@ func (p *Plugin) proposeArchive(req api.ProposeRequest, next *api.Record) error 
 	var arch *api.Archived
 	err = al.use(func(ak Key) error {
 		return ol.use(func(ok Key) error {
-			var err error
-			arch, err = p.kr.Archive(ak, next.Cluster, ok)
-			return err
+			var aerr error
+			arch, aerr = p.kr.Archive(ak, next.Cluster, ok)
+			return aerr
 		})
 	})
 	if err != nil {

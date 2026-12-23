@@ -33,8 +33,7 @@ func (p *Plugin) ServeKMS(ln net.Listener) error {
 	s := grpc.NewServer()
 	kmsapi.RegisterKeyManagementServiceServer(s, &kmsServer{p: p})
 	if !p.trackGRPC(s) {
-		ln.Close()
-		return nil
+		return ln.Close()
 	}
 	if err := s.Serve(ln); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 		return err

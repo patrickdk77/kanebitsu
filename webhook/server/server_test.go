@@ -32,6 +32,39 @@ import (
 	"github.com/patrickdk77/kanebitsu/webhook/tangslot"
 )
 
+func doRequest(t *testing.T, c *http.Client, method, url, contentType string, body io.Reader) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, url, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return c.Do(req)
+}
+
+func closeBody(t *testing.T, resp *http.Response) {
+	t.Helper()
+	if err := resp.Body.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
+}
+
 type memGen struct {
 	mu   sync.Mutex
 	g    uint64
@@ -289,16 +322,16 @@ func (e *env) swapUnlock(edit func(*api.UnlockContext)) http.RoundTripper {
 
 func (e *env) pendingIDs() []string {
 	e.t.Helper()
-	resp, err := e.client.Get(e.ts.URL + api.WebhookPathPending)
+	resp, err := doRequest(e.t, e.client, http.MethodGet, e.ts.URL+api.WebhookPathPending, "", nil)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeBody(e.t, resp)
 	var list []api.PendingUnlock
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		e.t.Fatal(err)
 	}
-	var ids []string
+	ids := make([]string, 0, len(list))
 	for _, p := range list {
 		ids = append(ids, p.ID)
 	}
@@ -307,11 +340,11 @@ func (e *env) pendingIDs() []string {
 
 func (e *env) pendingList() []api.PendingUnlock {
 	e.t.Helper()
-	resp, err := e.client.Get(e.ts.URL + api.WebhookPathPending)
+	resp, err := doRequest(e.t, e.client, http.MethodGet, e.ts.URL+api.WebhookPathPending, "", nil)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeBody(e.t, resp)
 	var list []api.PendingUnlock
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		e.t.Fatal(err)
@@ -333,11 +366,11 @@ func (e *env) wantPending(id string, body []byte, signers ...string) {
 func (e *env) approve(sa api.SignedApproval) (int, string) {
 	e.t.Helper()
 	b, _ := json.Marshal(sa)
-	resp, err := e.client.Post(e.ts.URL+api.WebhookPathApprove, "application/json", bytes.NewReader(b))
+	resp, err := doRequest(e.t, e.client, http.MethodPost, e.ts.URL+api.WebhookPathApprove, "application/json", bytes.NewReader(b))
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeBody(e.t, resp)
 	out, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(out)
 }
@@ -384,7 +417,7 @@ func TestWrapRefusesWrongThumbprint(t *testing.T) {
 	for _, thp := range []string{otherThp, "", "AAAA"} {
 		req := e.req(tangslot.AttestNone)
 		req.Params["thp"] = thp
-		if _, err := e.slot(nil, nil).Wrap(context.Background(), req, secret, nil); err == nil {
+		if _, err = e.slot(nil, nil).Wrap(context.Background(), req, secret, nil); err == nil {
 			t.Errorf("thp %q: wrap succeeded", thp)
 		}
 	}
@@ -394,7 +427,9 @@ func TestWrapRefusesWrongThumbprint(t *testing.T) {
 		t.Fatal(err)
 	}
 	impostor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(impostorKeys.DefaultAdvertisement())
+		if _, werr := w.Write(impostorKeys.DefaultAdvertisement()); werr != nil {
+			t.Error(werr)
+		}
 	}))
 	defer impostor.Close()
 	req := e.req(tangslot.AttestNone)
@@ -482,13 +517,16 @@ func TestNonceReused(t *testing.T) {
 	if _, err := e.slot(fakeAttester{node: "m1"}, rt).Unwrap(context.Background(), e.req(tangslot.AttestTPM), w, nil); err != nil {
 		t.Fatal(err)
 	}
-	replay, _ := http.NewRequest(http.MethodPost, e.ts.URL+path, bytes.NewReader(body))
+	replay, err := http.NewRequestWithContext(t.Context(), http.MethodPost, e.ts.URL+path, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
 	replay.Header = hdr
 	resp, err := e.client.Do(replay)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("replay got %d, want 403", resp.StatusCode)
 	}
@@ -543,13 +581,13 @@ func TestApprovalHoldThenApprove(t *testing.T) {
 	res := e.unwrapAsync(w)
 	p := <-pend
 
-	resp, err := e.client.Get(e.ts.URL + api.WebhookPathPending)
+	resp, err := doRequest(t, e.client, http.MethodGet, e.ts.URL+api.WebhookPathPending, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var list []api.PendingUnlock
 	err = json.NewDecoder(resp.Body).Decode(&list)
-	resp.Body.Close()
+	closeBody(t, resp)
 	if err != nil || len(list) != 1 {
 		t.Fatalf("pending list %v %v", list, err)
 	}
@@ -620,13 +658,22 @@ func TestHoldOutlivesReadTimeout(t *testing.T) {
 	t.Cleanup(func() { readTimeout = old })
 	e, pend := holdEnv(t, 700*time.Millisecond, nil)
 	w := e.wrap(tangslot.AttestTPM, secret)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	hs := NewHTTPServer("", e.srv.Handler(), nil)
-	go func() { _ = hs.Serve(ln) }()
-	t.Cleanup(func() { _ = hs.Close() })
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- hs.Serve(ln) }()
+	t.Cleanup(func() {
+		if cerr := hs.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+		if serr := <-serveErr; !errors.Is(serr, http.ErrServerClosed) {
+			t.Error(serr)
+		}
+	})
 	e.base = "http://" + ln.Addr().String()
 	res := e.unwrapAsync(w)
 	<-pend
@@ -640,18 +687,18 @@ func TestNotifyCommand(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "notify.sh")
 	out := filepath.Join(dir, "env.txt")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nenv | grep '^KANEBITSU_' | sort > \"$1\"\n"), 0o700); err != nil {
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nenv | grep '^KANEBITSU_' | sort > \"$1\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	e, pend := holdEnv(t, 30*time.Second, func(o *Options) { o.Notify = []string{script, out} })
+	e, pend := holdEnv(t, 30*time.Second, func(o *Options) { o.Notify = []string{"/bin/sh", script, out} })
 	e.srv.onNotify = func(id string, err error) { done <- err }
 	res := e.unwrapAsync(e.wrap(tangslot.AttestTPM, secret))
 	p := <-pend
 	if err := <-done; err != nil {
 		t.Fatalf("notify: %v", err)
 	}
-	b, err := os.ReadFile(out)
+	b, err := openTestRoot(t, dir).ReadFile("env.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,20 +737,20 @@ func TestRecRequestValidation(t *testing.T) {
 		"private request": {exchThp, string(privJSON), http.StatusBadRequest},
 	}
 	for name, c := range cases {
-		resp, err := e.client.Post(e.ts.URL+"/rec/"+c.kid, tang.ContentTypeJWK, strings.NewReader(c.body))
+		resp, err := doRequest(t, e.client, http.MethodPost, e.ts.URL+"/rec/"+c.kid, tang.ContentTypeJWK, strings.NewReader(c.body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
+		closeBody(t, resp)
 		if resp.StatusCode != c.want {
 			t.Errorf("%s: got %d, want %d", name, resp.StatusCode, c.want)
 		}
 	}
-	resp, err := e.client.Get(e.ts.URL + "//adv/")
+	resp, err := doRequest(t, e.client, http.MethodGet, e.ts.URL+"//adv/", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != tang.ContentTypeJWS {
 		t.Fatalf("//adv/: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
@@ -750,7 +797,7 @@ type mldsaAdmin struct {
 
 func newAdmins(t *testing.T, ids ...string) ([]*mldsaAdmin, api.SignerSet) {
 	t.Helper()
-	var admins []*mldsaAdmin
+	admins := make([]*mldsaAdmin, 0, len(ids))
 	ss := api.SignerSet{Threshold: 2}
 	for _, id := range ids {
 		priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
@@ -1013,11 +1060,11 @@ func TestApproveBodyLimit(t *testing.T) {
 	}
 	post := func(body []byte) (int, string) {
 		t.Helper()
-		resp, err := e.client.Post(e.ts.URL+api.WebhookPathApprove, "application/json", bytes.NewReader(body))
+		resp, err := doRequest(t, e.client, http.MethodPost, e.ts.URL+api.WebhookPathApprove, "application/json", bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer closeBody(t, resp)
 		out, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(out)
 	}

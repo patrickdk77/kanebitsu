@@ -24,8 +24,9 @@ func TestUnlockOrderPasses(t *testing.T) {
 	e.init()
 	e.waitLoaded(k.ID)
 
-	var got [][]string
-	for _, c := range w.callsFor(k.ID) {
+	calls := w.callsFor(k.ID)
+	got := make([][]string, 0, len(calls))
+	for _, c := range calls {
 		got = append(got, c.types)
 	}
 	want := [][]string{{"tpm"}, {"tpm", "awskms"}}
@@ -145,7 +146,7 @@ func TestOperatorUnlockLeavesTangToTheRunningAttempt(t *testing.T) {
 		return e.p.keys[k.ID].bgCancel == nil
 	})
 	if ks := e.keyStatus(k.ID); ks.Error != "" || !ks.Loaded {
-		t.Fatalf("status after the cancelled attempt: %+v", ks)
+		t.Fatalf("status after the canceled attempt: %+v", ks)
 	}
 }
 
@@ -221,7 +222,7 @@ func TestActiveKeySwitchesOnlyWhenLoaded(t *testing.T) {
 
 	k1r, k2a := k1, k2
 	k1r.State, k2a.State = api.KeyRetiring, api.KeyActive
-	if _, err := e.p.Push(b.add(ns, k1r, k2a, k3)); err != nil {
+	if _, err = e.p.Push(b.add(ns, k1r, k2a, k3)); err != nil {
 		t.Fatal(err)
 	}
 	if st := status(); st.Healthz != "ok" || st.KeyId != k2.ID {
@@ -231,13 +232,13 @@ func TestActiveKeySwitchesOnlyWhenLoaded(t *testing.T) {
 	if err != nil || enc.KeyId != k2.ID {
 		t.Fatalf("encrypt after activating k2: %v %v", enc, err)
 	}
-	if dec, err := c.Decrypt(ctx, &kmsapi.DecryptRequest{KeyId: old.KeyId, Ciphertext: old.Ciphertext}); err != nil || string(dec.Plaintext) != "under k1" {
-		t.Fatalf("decrypt under the retiring key: %v", err)
+	if dec, decErr := c.Decrypt(ctx, &kmsapi.DecryptRequest{KeyId: old.KeyId, Ciphertext: old.Ciphertext}); decErr != nil || string(dec.Plaintext) != "under k1" {
+		t.Fatalf("decrypt under the retiring key: %v", decErr)
 	}
 
 	k2r, k3a := k2a, k3
 	k2r.State, k3a.State = api.KeyRetiring, api.KeyActive
-	if _, err := e.p.Push(b.add(ns, k1r, k2r, k3a)); err != nil {
+	if _, err = e.p.Push(b.add(ns, k1r, k2r, k3a)); err != nil {
 		t.Fatal(err)
 	}
 	if st := status(); st.Healthz == "ok" || st.KeyId != "" {

@@ -8,10 +8,10 @@ import (
 	"github.com/patrickdk77/kanebitsu/api"
 )
 
-const specExample = `1 of [2 of [1 of [tpm:m1, tpm:m2, tpm:m3], tang:https://unlock.example/?thp=AbC&attest=tpm], awskms:arn:aws:kms:us-east-1:111122223333:key/abcd, 2 of [age:age1aaa, age:age1bbb, age:age1ccc]]`
+const specExample = `1 of [2 of [1 of [tpm:m1, tpm:m2, tpm:m3], tang:https://unlock.example/?thp=AbC&attest=tpm], awskms:arn:aws:kms:us-east-1:111122223333:key/abcd, 2 of [age:age1pq1aaa, age:age1pq1bbb, age:age1pq1ccc]]`
 
 func testNodes(names ...string) []api.NodeInfo {
-	var out []api.NodeInfo
+	out := make([]api.NodeInfo, 0, len(names))
 	for _, n := range names {
 		out = append(out, api.NodeInfo{Name: n, TPMWrapPub: "pub-" + n, TPMAKPub: "ak-" + n})
 	}
@@ -41,7 +41,7 @@ func TestParsePolicySpecExample(t *testing.T) {
 	if s := p.Children[1].Slot; s.Params["keyArn"] != "arn:aws:kms:us-east-1:111122223333:key/abcd" {
 		t.Fatalf("awskms slot %+v", s)
 	}
-	if s := p.Children[2].Children[2].Slot; s.Params["recipient"] != "age1ccc" {
+	if s := p.Children[2].Children[2].Slot; s.Params["recipient"] != "age1pq1ccc" {
 		t.Fatalf("age slot %+v", s)
 	}
 
@@ -62,7 +62,7 @@ func TestParsePolicySpecExample(t *testing.T) {
 		t.Fatalf("tpm pub %q", pub)
 	}
 	formatted := FormatPolicy(&tree)
-	wantFmt := `1 of [2 of [1 of [tpm:m1, tpm:m2, tpm:m3], tang:https://unlock.example/?attest=tpm&thp=AbC], awskms:arn:aws:kms:us-east-1:111122223333:key/abcd, 2 of [age:age1aaa, age:age1bbb, age:age1ccc]]`
+	wantFmt := `1 of [2 of [1 of [tpm:m1, tpm:m2, tpm:m3], tang:https://unlock.example/?attest=tpm&thp=AbC], awskms:arn:aws:kms:us-east-1:111122223333:key/abcd, 2 of [age:age1pq1aaa, age:age1pq1bbb, age:age1pq1ccc]]`
 	if formatted != wantFmt {
 		t.Fatalf("format\n got %s\nwant %s", formatted, wantFmt)
 	}
@@ -245,6 +245,24 @@ func TestParseSlot(t *testing.T) {
 	for _, bad := range []string{"1 of [tpm:m1]", "tpm:m1, tpm:m2", "tpm:m1]", ""} {
 		if _, err := ParseSlot(bad); err == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestPolicyRefusesX25519Age(t *testing.T) {
+	const x25519 = "age:age152mrkrlg83nvnt2yjwmnae777u9pcxerk4s9hsadlwh8axt7muks3fu3v9"
+	const want = "X25519 age recipients (age1...) are not post-quantum: use an age1pq1 recipient"
+	for _, expr := range []string{x25519, "1 of [tpm:m1, " + x25519 + "]"} {
+		if p, err := ParsePolicy(expr); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("ParsePolicy(%q): %+v, %v", expr, p, err)
+		}
+	}
+	if s, err := ParseSlot(x25519); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("ParseSlot(%q): %+v, %v", x25519, s, err)
+	}
+	for _, ok := range []string{"age:age1pq1aaa", "age:age1yubikey1qxyz"} {
+		if _, err := ParseSlot(ok); err != nil {
+			t.Errorf("ParseSlot(%q): %v", ok, err)
 		}
 	}
 }

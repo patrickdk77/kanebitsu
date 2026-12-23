@@ -25,11 +25,12 @@ func namespacedDigest(algs map[string]crypto.Hash, alg, namespace string, msg []
 }
 
 func bindAAD(aad, secret []byte) ([]byte, error) {
-	if len(aad) > math.MaxUint16 {
+	n := len(aad)
+	if n > math.MaxUint16 {
 		return nil, errors.New("AAD too long")
 	}
-	pt := make([]byte, 0, 2+len(aad)+len(secret))
-	pt = binary.BigEndian.AppendUint16(pt, uint16(len(aad)))
+	pt := make([]byte, 0, 2+n+len(secret))
+	pt = binary.BigEndian.AppendUint16(pt, uint16(n))
 	pt = append(pt, aad...)
 	return append(pt, secret...), nil
 }

@@ -25,7 +25,11 @@ func hasCapSysAdmin(t *testing.T) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		if v, ok := strings.CutPrefix(sc.Text(), "CapEff:"); ok {
@@ -34,6 +38,36 @@ func hasCapSysAdmin(t *testing.T) bool {
 		}
 	}
 	return false
+}
+
+func readFileIn(dir, name string) (b []byte, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return root.ReadFile(name)
+}
+
+func openHeld(dir, name string) (f *os.File, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return root.OpenFile(name, os.O_RDWR, 0)
+}
+
+func openRDWRIn(dir, name string) (err error) {
+	f, err := openHeld(dir, name)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func TestFanotifyReadOnlyBindMount(t *testing.T) {
@@ -50,43 +84,53 @@ func TestFanotifyReadOnlyBindMount(t *testing.T) {
 	closed := false
 	defer func() {
 		if !closed {
-			n.Close()
+			if cerr := n.Close(); cerr != nil {
+				t.Error(cerr)
+			}
 		}
 	}()
 	dir := t.TempDir()
 	rw, ro := filepath.Join(dir, "staging"), filepath.Join(dir, "target")
 	for _, d := range []string{rw, ro} {
-		if err := os.Mkdir(d, 0o750); err != nil {
+		if err = os.Mkdir(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := (driver.TmpfsMounter{}).Bind(rw, ro, true); err != nil {
+	if err = (driver.TmpfsMounter{}).Bind(rw, ro, true); err != nil {
 		if errors.Is(err, unix.EPERM) {
 			t.Skipf("bind mount: %v", err)
 		}
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { unix.Unmount(ro, unix.MNT_DETACH) })
-	if m, ok, err := mountinfo.Lookup(ro); err != nil || !ok || !m.Has("ro") {
-		t.Fatalf("read-only bind in /proc/self/mountinfo: %+v, %v, %v", m, ok, err)
+	t.Cleanup(func() {
+		if uerr := unix.Unmount(ro, unix.MNT_DETACH); uerr != nil && !errors.Is(uerr, unix.EINVAL) && !errors.Is(uerr, unix.ENOENT) {
+			t.Error(uerr)
+		}
+	})
+	if m, ok, lookupErr := mountinfo.Lookup(ro); lookupErr != nil || !ok || !m.Has("ro") {
+		t.Fatalf("read-only bind in /proc/self/mountinfo: %+v, %v, %v", m, ok, lookupErr)
 	}
 
 	path := filepath.Join(rw, "secret")
-	if err := os.WriteFile(path, []byte("old value that is longer"), 0o600); err != nil {
+	if err = os.WriteFile(path, []byte("old value that is longer"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.OpenFile(filepath.Join(ro, "secret"), os.O_RDWR, 0); !errors.Is(err, unix.EROFS) {
+	if err = openRDWRIn(ro, "secret"); !errors.Is(err, unix.EROFS) {
 		t.Fatalf("O_RDWR open through the read-only bind: %v, want EROFS", err)
 	}
 	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
+	if err = unix.Stat(path, &st); err != nil {
 		t.Fatal(err)
 	}
-	held, err := os.OpenFile(path, os.O_RDWR, 0)
+	held, err := openHeld(rw, "secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer held.Close()
+	defer func() {
+		if cerr := held.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
 
 	if err := n.Mark(held); err != nil {
 		t.Fatal(err)
@@ -117,7 +161,7 @@ func TestFanotifyReadOnlyBindMount(t *testing.T) {
 	read := make(chan []byte, 1)
 	readErr := make(chan error, 1)
 	go func() {
-		b, err := os.ReadFile(filepath.Join(ro, "secret"))
+		b, err := readFileIn(ro, "secret")
 		if err != nil {
 			readErr <- err
 			return
@@ -139,7 +183,7 @@ func TestFanotifyReadOnlyBindMount(t *testing.T) {
 	if ev.err != nil {
 		t.Fatalf("handler: %v", ev.err)
 	}
-	if ev.dev != uint64(st.Dev) || ev.ino != st.Ino {
+	if ev.dev != st.Dev || ev.ino != st.Ino {
 		t.Errorf("event fd identifies dev %d ino %d, want %d %d", ev.dev, ev.ino, st.Dev, st.Ino)
 	}
 	if ev.flags&unix.O_ACCMODE != unix.O_RDONLY {
@@ -172,21 +216,27 @@ func TestMarkGoesThroughHeldFd(t *testing.T) {
 	closed := false
 	defer func() {
 		if !closed {
-			n.Close()
+			if cerr := n.Close(); cerr != nil {
+				t.Error(cerr)
+			}
 		}
 	}()
 	dir := t.TempDir()
 	path, moved, other := filepath.Join(dir, "secret"), filepath.Join(dir, "moved"), filepath.Join(dir, "other")
 	for _, p := range []string{path, other} {
-		if err := os.WriteFile(p, []byte(filepath.Base(p)), 0o600); err != nil {
+		if err = os.WriteFile(p, []byte(filepath.Base(p)), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	held, err := os.OpenFile(path, os.O_RDWR, 0)
+	held, err := openHeld(dir, "secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer held.Close()
+	defer func() {
+		if cerr := held.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
 	var heldSt, otherSt unix.Stat_t
 	if err := unix.Fstat(int(held.Fd()), &heldSt); err != nil {
 		t.Fatal(err)
@@ -197,7 +247,7 @@ func TestMarkGoesThroughHeldFd(t *testing.T) {
 	if err := os.Rename(path, moved); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(other, path); err != nil {
+	if err := os.Symlink(filepath.Base(other), path); err != nil {
 		t.Fatal(err)
 	}
 
@@ -219,7 +269,7 @@ func TestMarkGoesThroughHeldFd(t *testing.T) {
 		t.Helper()
 		done := make(chan error, 1)
 		go func() {
-			_, err := os.ReadFile(p)
+			_, err := readFileIn(filepath.Dir(p), filepath.Base(p))
 			done <- err
 		}()
 		select {
@@ -249,7 +299,7 @@ func TestMarkGoesThroughHeldFd(t *testing.T) {
 		t.Errorf("opens of the symlink target raised events %v; the mark followed the path, not the held fd (other is dev %d ino %d)", got, otherSt.Dev, otherSt.Ino)
 	}
 	read(moved)
-	if got := seen(); len(got) != 1 || got[0] != (key{uint64(heldSt.Dev), heldSt.Ino}) {
+	if got := seen(); len(got) != 1 || got[0] != (key{heldSt.Dev, heldSt.Ino}) {
 		t.Errorf("open of the held inode raised events %v, want one for dev %d ino %d", got, heldSt.Dev, heldSt.Ino)
 	}
 

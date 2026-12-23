@@ -38,7 +38,7 @@ func loadTLS(certFile, keyFile, caFile string, peerNames []string) (server, clie
 	if err != nil {
 		return nil, nil, fmt.Errorf("source: peer TLS: %w", err)
 	}
-	client.InsecureSkipVerify = true
+	client.InsecureSkipVerify = true //nolint:gosec // peers dial pod IPs their certificates do not name; verifyPeerChain checks the chain and CN
 	verifyPeerChain(server, server.ClientCAs, peerNames)
 	verifyPeerChain(client, client.RootCAs, peerNames)
 	return server, client, nil
@@ -187,7 +187,7 @@ func (a *Agent) broadcast(u Update) {
 	}
 }
 
-func (a *Agent) postUpdate(ctx context.Context, addr string, body []byte) error {
+func (a *Agent) postUpdate(ctx context.Context, addr string, body []byte) (err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+PathUpdate, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -197,15 +197,17 @@ func (a *Agent) postUpdate(ctx context.Context, addr string, body []byte) error 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("status %s", resp.Status)
+		return errors.Join(fmt.Errorf("status %s", resp.Status), err)
 	}
-	return nil
+	return err
 }
 
-func (a *Agent) fetchSnapshot(ctx context.Context, addr string) (Snapshot, error) {
+func (a *Agent) fetchSnapshot(ctx context.Context, addr string) (_ Snapshot, err error) {
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.SnapshotTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+PathSnapshot, nil)
@@ -216,7 +218,9 @@ func (a *Agent) fetchSnapshot(ctx context.Context, addr string) (Snapshot, error
 	if err != nil {
 		return Snapshot{}, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return Snapshot{}, fmt.Errorf("status %s", resp.Status)
 	}

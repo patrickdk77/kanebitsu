@@ -27,8 +27,8 @@ type attester struct{ t *TPM }
 
 func (a attester) Node() string { return a.t.node }
 
-func (a attester) Attest(ctx context.Context, nonce []byte) (api.Attestation, error) {
-	if err := ctx.Err(); err != nil {
+func (a attester) Attest(ctx context.Context, nonce []byte) (_ api.Attestation, err error) {
+	if err = ctx.Err(); err != nil {
 		return api.Attestation{}, err
 	}
 	t := a.t
@@ -41,7 +41,11 @@ func (a attester) Attest(ctx context.Context, nonce []byte) (api.Attestation, er
 	if err != nil {
 		return api.Attestation{}, fmt.Errorf("tpm: load attestation key: %w", err)
 	}
-	defer t.flush(h.Handle)
+	defer func() {
+		if ferr := t.flush(h.Handle); ferr != nil {
+			err = errors.Join(err, fmt.Errorf("tpm: flush attestation key: %w", ferr))
+		}
+	}()
 
 	qd := sha256.Sum256(nonce)
 	for range 3 {

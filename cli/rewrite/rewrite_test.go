@@ -62,16 +62,19 @@ func fakeMapper(t *testing.T) meta.RESTMapper {
 
 func TestResolve(t *testing.T) {
 	m := fakeMapper(t)
-	for in, want := range map[string]schema.GroupVersionResource{
-		"secrets":             secretsGVR,
-		" Secrets ":           secretsGVR,
-		"secret":              secretsGVR,
-		"deployments.apps":    {Group: "apps", Version: "v1", Resource: "deployments"},
-		"deployments.v1.apps": {Group: "apps", Version: "v1", Resource: "deployments"},
+	for _, c := range []struct {
+		in   string
+		want schema.GroupVersionResource
+	}{
+		{"secrets", secretsGVR},
+		{" Secrets ", secretsGVR},
+		{"secret", secretsGVR},
+		{"deployments.apps", schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}},
+		{"deployments.v1.apps", schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}},
 	} {
-		got, err := Resolve(m, in)
-		if err != nil || got != want {
-			t.Errorf("%q: got %v %v, want %v", in, got, err, want)
+		got, err := Resolve(m, c.in)
+		if err != nil || got != c.want {
+			t.Errorf("%q: got %v %v, want %v", c.in, got, err, c.want)
 		}
 	}
 	if _, err := Resolve(m, "widgets"); err == nil {
@@ -80,7 +83,7 @@ func TestResolve(t *testing.T) {
 }
 
 func TestRunRetriesConflicts(t *testing.T) {
-	var objs []runtime.Object
+	objs := make([]runtime.Object, 0, 17)
 	for _, ns := range []string{"default", "kube-system", "team-a"} {
 		for i := range 5 {
 			objs = append(objs, object("Secret", ns, fmt.Sprintf("s%d", i)))
@@ -186,7 +189,7 @@ func (g gatedRI) Update(ctx context.Context, obj *unstructured.Unstructured, opt
 }
 
 func TestRunConcurrencyLimit(t *testing.T) {
-	var objs []runtime.Object
+	objs := make([]runtime.Object, 0, 40)
 	for i := range 40 {
 		objs = append(objs, object("Secret", "default", fmt.Sprintf("s%02d", i)))
 	}

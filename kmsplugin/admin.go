@@ -43,8 +43,7 @@ func (p *Plugin) ServeAdmin(ln net.Listener, local bool) error {
 		IdleTimeout:       2 * time.Minute,
 	}
 	if !p.trackHTTP(s) {
-		ln.Close()
-		return nil
+		return ln.Close()
 	}
 	if err := s.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -86,9 +85,11 @@ func (p *Plugin) guard(local bool, access int, h http.HandlerFunc) http.Handler 
 	})
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+func (p *Plugin) writeJSON(w http.ResponseWriter, r *http.Request, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		p.log.Warn("write admin response", "path", r.URL.Path, "remote", r.RemoteAddr, "error", err)
+	}
 }
 
 func writeError(w http.ResponseWriter, err error) {
@@ -108,7 +109,7 @@ func decodeBody(w http.ResponseWriter, r *http.Request, limit int64, v any) erro
 }
 
 func (p *Plugin) handleStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, p.Status())
+	p.writeJSON(w, r, p.Status())
 }
 
 func (p *Plugin) handleUnlock(w http.ResponseWriter, r *http.Request) {
@@ -122,7 +123,7 @@ func (p *Plugin) handleUnlock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, api.UnlockResponse{Status: st})
+	p.writeJSON(w, r, api.UnlockResponse{Status: st})
 }
 
 func (p *Plugin) handleGetChain(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +136,7 @@ func (p *Plugin) handleGetChain(w http.ResponseWriter, r *http.Request) {
 	if chain == nil {
 		chain = []api.SignedRecord{}
 	}
-	writeJSON(w, api.ChainResponse{Chain: chain})
+	p.writeJSON(w, r, api.ChainResponse{Chain: chain})
 }
 
 func (p *Plugin) handlePushChain(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +150,7 @@ func (p *Plugin) handlePushChain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, p.Status())
+	p.writeJSON(w, r, p.Status())
 }
 
 func (p *Plugin) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +163,7 @@ func (p *Plugin) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "node info: "+err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	writeJSON(w, ni)
+	p.writeJSON(w, r, ni)
 }
 
 func (p *Plugin) handlePropose(w http.ResponseWriter, r *http.Request) {
@@ -176,7 +177,7 @@ func (p *Plugin) handlePropose(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, resp)
+	p.writeJSON(w, r, resp)
 }
 
 var HybridCurves = slices.Clone(pqtls.Curves)

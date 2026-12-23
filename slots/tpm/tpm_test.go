@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,9 +31,13 @@ func newSim(t *testing.T) *simulator.Simulator {
 	t.Helper()
 	sim, err := simulator.Get()
 	if err != nil {
-		t.Fatalf("start simulator: %v", err)
+		t.Skipf("TPM simulator unavailable: %v", err)
 	}
-	t.Cleanup(func() { sim.Close() })
+	t.Cleanup(func() {
+		if err := sim.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	return sim
 }
 
@@ -42,8 +47,33 @@ func openSim(t *testing.T, sim *simulator.Simulator, cfg Config) *TPM {
 	if err != nil {
 		t.Fatalf("OpenTransport: %v", err)
 	}
-	t.Cleanup(func() { tp.Close() })
+	t.Cleanup(func() {
+		if err := tp.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	return tp
+}
+
+func closeOrFatal(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
 }
 
 func nodeInfo(t *testing.T, tp *TPM) api.NodeInfo {
@@ -70,7 +100,7 @@ func secret32() []byte {
 	return b
 }
 
-func extendPCR(t *testing.T, sim *simulator.Simulator, pcr int) {
+func extendPCR(t *testing.T, sim *simulator.Simulator, pcr uint32) {
 	t.Helper()
 	_, err := tpm2.PCRExtend{
 		PCRHandle: tpm2.AuthHandle{Handle: tpm2.TPMHandle(pcr), Auth: tpm2.PasswordAuth(nil)},
@@ -147,7 +177,7 @@ func TestUnwrapWrongNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wrap: %v", err)
 	}
-	if _, err := tp.Slot().Unwrap(ctx, req, wrapped, nil); !errors.Is(err, api.ErrNotThisNode) {
+	if _, err = tp.Slot().Unwrap(ctx, req, wrapped, nil); !errors.Is(err, api.ErrNotThisNode) {
 		t.Fatalf("Unwrap for node m2 on m1: %v, want ErrNotThisNode", err)
 	}
 
@@ -214,7 +244,7 @@ func TestPersistenceAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wrap: %v", err)
 	}
-	if err := tp1.Close(); err != nil {
+	if err = tp1.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	st, err := os.Stat(filepath.Join(dir, StateFile))
@@ -225,7 +255,7 @@ func TestPersistenceAcrossReopen(t *testing.T) {
 		t.Fatalf("state file mode %v, want 0600", st.Mode().Perm())
 	}
 
-	if err := sim.Reset(); err != nil {
+	if err = sim.Reset(); err != nil {
 		t.Fatalf("simulator reboot: %v", err)
 	}
 	tp2 := openSim(t, sim, cfg)
@@ -237,7 +267,7 @@ func TestPersistenceAcrossReopen(t *testing.T) {
 	if err != nil || !bytes.Equal(got, secret) {
 		t.Fatalf("Unwrap after reboot = %x, %v", got, err)
 	}
-	tp2.Close()
+	closeOrFatal(t, tp2)
 
 	tp3 := openSim(t, sim, cfg)
 	if info3 := nodeInfo(t, tp3); info3 != info1 {
@@ -253,7 +283,7 @@ func TestPersistenceTPMCleared(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{StateDir: dir, Node: "m1"}
 	tp := openSim(t, sim, cfg)
-	tp.Close()
+	closeOrFatal(t, tp)
 	if err := sim.ManufactureReset(); err != nil {
 		t.Fatalf("manufacture reset: %v", err)
 	}
@@ -288,7 +318,7 @@ func TestPCRBinding(t *testing.T) {
 		t.Logf("Unwrap after PCR 7 changed: %v", err)
 	}
 
-	tp.Close()
+	closeOrFatal(t, tp)
 	if err := sim.Reset(); err != nil {
 		t.Fatalf("simulator reboot: %v", err)
 	}
@@ -337,7 +367,7 @@ func TestHybridRoundTrip(t *testing.T) {
 	if err != nil || len(ek) != mlkem.EncapsulationKeySize768 {
 		t.Fatalf("TPMKEMPub is %d bytes, %v", len(ek), err)
 	}
-	if _, err := mlkem.NewEncapsulationKey768(ek); err != nil {
+	if _, err = mlkem.NewEncapsulationKey768(ek); err != nil {
 		t.Fatalf("TPMKEMPub: %v", err)
 	}
 
@@ -351,8 +381,8 @@ func TestHybridRoundTrip(t *testing.T) {
 	if want := 1 + 256 + mlkem.CiphertextSize768 + 12 + 32 + 16; len(wrapped) != want || wrapped[0] != hybridVersion {
 		t.Fatalf("wrapped is %d bytes, version %d; want %d bytes, version 2", len(wrapped), wrapped[0], want)
 	}
-	if got, err := tp.Slot().Unwrap(ctx, req, wrapped, nil); err != nil || !bytes.Equal(got, secret) {
-		t.Fatalf("Unwrap = %x, %v", got, err)
+	if got, unwrapErr := tp.Slot().Unwrap(ctx, req, wrapped, nil); unwrapErr != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("Unwrap = %x, %v", got, unwrapErr)
 	}
 	wrapped2, err := tp.Slot().Wrap(ctx, req, secret, nil)
 	if err != nil || wrapped2[0] != hybridVersion {
@@ -374,7 +404,7 @@ func TestHybridWrongNode(t *testing.T) {
 	ctx := context.Background()
 	m2 := openSim(t, sim, Config{StateDir: t.TempDir(), Node: "m2"})
 	info2 := nodeInfo(t, m2)
-	m2.Close()
+	closeOrFatal(t, m2)
 	tp := openSim(t, sim, Config{StateDir: t.TempDir(), Node: "m1"})
 	info := nodeInfo(t, tp)
 	if info.TPMKEMPub == info2.TPMKEMPub {
@@ -386,7 +416,7 @@ func TestHybridWrongNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wrap: %v", err)
 	}
-	if _, err := tp.Slot().Unwrap(ctx, req, wrapped, nil); !errors.Is(err, api.ErrNotThisNode) {
+	if _, err = tp.Slot().Unwrap(ctx, req, wrapped, nil); !errors.Is(err, api.ErrNotThisNode) {
 		t.Fatalf("Unwrap for node m2 on m1: %v, want ErrNotThisNode", err)
 	}
 	named := cloneReq(req)
@@ -414,7 +444,7 @@ func TestHybridWrongNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wrap: %v", err)
 	}
-	wantErr(t, func() error { _, err := tp.Slot().Unwrap(ctx, mixed, wrapped, nil); return err }(), "different ML-KEM key")
+	wantErr(t, func() error { _, unwrapErr := tp.Slot().Unwrap(ctx, mixed, wrapped, nil); return unwrapErr }(), "different ML-KEM key")
 	delete(mixed.Params, "kem")
 	_, err = tp.Slot().Unwrap(ctx, mixed, wrapped, nil)
 	wantErr(t, err, "open hybrid slot")
@@ -480,15 +510,17 @@ func TestHybridPCRBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wrap: %v", err)
 	}
-	if got, err := tp.Slot().Unwrap(ctx, req, wrapped, nil); err != nil || !bytes.Equal(got, secret) {
-		t.Fatalf("Unwrap with PCR 7 unchanged = %x, %v", got, err)
+	if got, unwrapErr := tp.Slot().Unwrap(ctx, req, wrapped, nil); unwrapErr != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("Unwrap with PCR 7 unchanged = %x, %v", got, unwrapErr)
 	}
 	h, err := tp.load(tp.kem.keyBlob)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = tpm2.Unseal{ItemHandle: tpm2.AuthHandle{Handle: h.Handle, Name: h.Name, Auth: tpm2.PasswordAuth(nil)}}.Execute(transport.FromReadWriter(sim))
-	tp.flush(h.Handle)
+	if ferr := tp.flush(h.Handle); ferr != nil {
+		t.Fatal(ferr)
+	}
 	if err == nil {
 		t.Fatal("PCR-bound ML-KEM seed unsealed with a password session")
 	}
@@ -501,7 +533,7 @@ func TestHybridPCRBinding(t *testing.T) {
 	}
 	wantErr(t, err, "Unseal ML-KEM key")
 
-	tp.Close()
+	closeOrFatal(t, tp)
 	if err := sim.Reset(); err != nil {
 		t.Fatalf("simulator reboot: %v", err)
 	}
@@ -551,7 +583,7 @@ func TestHybridNodeInfoStable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wrap: %v", err)
 	}
-	tp1.Close()
+	closeOrFatal(t, tp1)
 	if err := sim.Reset(); err != nil {
 		t.Fatalf("simulator reboot: %v", err)
 	}
@@ -563,7 +595,7 @@ func TestHybridNodeInfoStable(t *testing.T) {
 		if got, err := tp.Slot().Unwrap(ctx, req, wrapped, nil); err != nil || !bytes.Equal(got, secret) {
 			t.Fatalf("open %d: Unwrap = %x, %v", i+2, got, err)
 		}
-		tp.Close()
+		closeOrFatal(t, tp)
 	}
 }
 
@@ -580,20 +612,21 @@ func TestKEMKeyAddedToOldState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wrap: %v", err)
 	}
-	tp.Close()
+	closeOrFatal(t, tp)
 
+	root := openTestRoot(t, dir)
 	path := filepath.Join(dir, StateFile)
-	b, err := os.ReadFile(path)
+	b, err := root.ReadFile(StateFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var st map[string]json.RawMessage
-	if err := json.Unmarshal(b, &st); err != nil {
+	if err = json.Unmarshal(b, &st); err != nil {
 		t.Fatal(err)
 	}
 	delete(st, "kem")
 	b, _ = json.Marshal(st)
-	if err := os.WriteFile(path, b, 0o600); err != nil {
+	if err = os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -604,8 +637,10 @@ func TestKEMKeyAddedToOldState(t *testing.T) {
 		t.Fatalf("NodeInfo after adding the ML-KEM key:\nold %+v\nnew %+v", old, info)
 	}
 	var stored keyState
-	b, _ = os.ReadFile(path)
-	if err := json.Unmarshal(b, &stored); err != nil || stored.KEM == nil {
+	if b, err = root.ReadFile(StateFile); err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(b, &stored); err != nil || stored.KEM == nil {
 		t.Fatalf("state file has no ML-KEM key after Open: %v", err)
 	}
 	req := hybridReq(info)
@@ -618,7 +653,7 @@ func TestKEMKeyAddedToOldState(t *testing.T) {
 	if !errors.Is(err, tpm2.TPMRCPolicyFail) {
 		t.Fatalf("Unwrap with PCR 7 changed since the RSA key was made: %v, want TPM_RC_POLICY_FAIL", err)
 	}
-	tp.Close()
+	closeOrFatal(t, tp)
 
 	if err := sim.Reset(); err != nil {
 		t.Fatalf("simulator reboot: %v", err)
@@ -699,12 +734,12 @@ func TestQuoteVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	var round api.Attestation
-	if err := json.Unmarshal(js, &round); err != nil {
+	if err = json.Unmarshal(js, &round); err != nil {
 		t.Fatal(err)
 	}
 
 	v := NewVerifier()
-	if err := v.Verify(round, nonce, info); err != nil {
+	if err = v.Verify(round, nonce, info); err != nil {
 		t.Fatalf("Verify good quote after JSON round trip: %v", err)
 	}
 	wantErr(t, v.Verify(att, []byte("another nonce"), info), "qualifying data")
@@ -730,7 +765,7 @@ func TestQuoteVerify(t *testing.T) {
 	wantErr(t, v.Verify(badQuote, nonce, info), "signature does not verify")
 
 	good := NewVerifierWithConfig(VerifierConfig{ExpectedPCRs: map[int][]byte{0: att.PCRs[0], 7: att.PCRs[7]}})
-	if err := good.Verify(att, nonce, info); err != nil {
+	if err = good.Verify(att, nonce, info); err != nil {
 		t.Fatalf("Verify with matching expected PCRs: %v", err)
 	}
 	wrong := bytes.Clone(att.PCRs[7])
@@ -744,7 +779,11 @@ func TestQuoteVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tp.flush(h.Handle)
+	defer func() {
+		if ferr := tp.flush(h.Handle); ferr != nil {
+			t.Error(ferr)
+		}
+	}()
 	qd := sha256.Sum256(nonce)
 	cert, err := tpm2.Certify{
 		ObjectHandle:   h,
@@ -840,7 +879,7 @@ func TestNVCounter(t *testing.T) {
 		t.Fatalf("Load after refused rollback = %d, want 5", g)
 	}
 
-	tp.Close()
+	closeOrFatal(t, tp)
 	if err := sim.Reset(); err != nil {
 		t.Fatalf("simulator reboot: %v", err)
 	}
@@ -897,7 +936,7 @@ func burnCounter(t *testing.T, sim *simulator.Simulator, index tpm2.TPMHandle, n
 
 func readGenFile(t *testing.T, dir string, index uint32) genFile {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("tpm-nv-%08x.json", index)))
+	b, err := openTestRoot(t, dir).ReadFile(fmt.Sprintf("tpm-nv-%08x.json", index))
 	if err != nil {
 		t.Fatalf("generation file: %v", err)
 	}
@@ -934,7 +973,7 @@ func TestNVCounterStartsHigh(t *testing.T) {
 	if err := gs.Store(2); err != nil {
 		t.Fatalf("Store(2) again: %v", err)
 	}
-	if f := readGenFile(t, dir, 0x01800002); f.Generation != 2 || f.Counter != 22 {
+	if f = readGenFile(t, dir, 0x01800002); f.Generation != 2 || f.Counter != 22 {
 		t.Fatalf("generation file = %+v, want generation 2 and counter 22", f)
 	}
 
@@ -947,6 +986,9 @@ func TestNVCounterStartsHigh(t *testing.T) {
 		t.Fatalf("Load of the old file after TPM2_Clear: %v, want ErrRollback", err)
 	}
 	wantErr(t, err, "never been incremented")
+	if err = tp.Close(); !errors.Is(err, tpm2.TPMRCHandle) {
+		t.Fatalf("Close after TPM2_Clear flushed the storage key: %v, want TPM_RC_HANDLE", err)
+	}
 	dir2 := t.TempDir()
 	c := openSim(t, sim, Config{StateDir: dir2, Node: "m1"})
 	if err := c.GenerationStore(0x01800004).Store(1); err != nil {
@@ -967,12 +1009,14 @@ func TestNVGenerationFileRestore(t *testing.T) {
 	dir := t.TempDir()
 	tp := openSim(t, sim, Config{StateDir: dir, Node: "m1"})
 	gs := tp.GenerationStore(0x01800001)
-	path := filepath.Join(dir, "tpm-nv-01800001.json")
+	root := openTestRoot(t, dir)
+	const name = "tpm-nv-01800001.json"
+	path := filepath.Join(dir, name)
 
 	if err := gs.Store(1); err != nil {
 		t.Fatalf("Store(1): %v", err)
 	}
-	old, err := os.ReadFile(path)
+	old, err := root.ReadFile(name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -980,13 +1024,16 @@ func TestNVGenerationFileRestore(t *testing.T) {
 		t.Fatalf("generation file mode %v, want 0600", st.Mode().Perm())
 	}
 	for _, g := range []uint64{2, 3} {
-		if err := gs.Store(g); err != nil {
+		if err = gs.Store(g); err != nil {
 			t.Fatalf("Store(%d): %v", g, err)
 		}
 	}
-	cur, _ := os.ReadFile(path)
+	cur, err := root.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	if err := os.WriteFile(path, old, 0o600); err != nil {
+	if err = root.WriteFile(name, old, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_, err = gs.Load()
@@ -995,19 +1042,19 @@ func TestNVGenerationFileRestore(t *testing.T) {
 	}
 	wantErr(t, err, "records TPM NV counter")
 	for _, g := range []uint64{1, 3, 4} {
-		if err := gs.Store(g); !errors.Is(err, api.ErrRollback) {
+		if err = gs.Store(g); !errors.Is(err, api.ErrRollback) {
 			t.Fatalf("Store(%d) with a restored old file: %v, want ErrRollback", g, err)
 		}
 	}
 
-	if err := os.WriteFile(path, cur, 0o600); err != nil {
+	if err = root.WriteFile(name, cur, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if g, err := gs.Load(); err != nil || g != 3 {
-		t.Fatalf("Load with the current file put back = %d, %v, want 3", g, err)
+	if g, loadErr := gs.Load(); loadErr != nil || g != 3 {
+		t.Fatalf("Load with the current file put back = %d, %v, want 3", g, loadErr)
 	}
 
-	if err := os.Remove(path); err != nil {
+	if err = os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	_, err = gs.Load()
@@ -1015,11 +1062,11 @@ func TestNVGenerationFileRestore(t *testing.T) {
 		t.Fatalf("Load with the file deleted: %v, want ErrRollback", err)
 	}
 	wantErr(t, err, "does not exist")
-	if err := gs.Store(4); !errors.Is(err, api.ErrRollback) {
+	if err = gs.Store(4); !errors.Is(err, api.ErrRollback) {
 		t.Fatalf("Store(4) with the file deleted: %v, want ErrRollback", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "tpm-nv-01800009.json"), cur, 0o600); err != nil {
+	if err = root.WriteFile("tpm-nv-01800009.json", cur, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_, err = tp.GenerationStore(0x01800009).Load()
@@ -1051,11 +1098,11 @@ func TestNVStoreFailedWriteKeepsCounter(t *testing.T) {
 	if err := gs.Store(1); err != nil {
 		t.Fatalf("Store(1): %v", err)
 	}
-	if err := os.Chmod(dir, 0o500); err != nil {
+	if err := os.Chmod(dir, 0o500); err != nil { //nolint:gosec // read-only state dir so the generation file write fails; a dir needs x to be read
 		t.Fatal(err)
 	}
 	err := gs.Store(2)
-	if cerr := os.Chmod(dir, 0o700); cerr != nil {
+	if cerr := os.Chmod(dir, 0o700); cerr != nil { //nolint:gosec // restores the test state dir; a dir needs x to be read
 		t.Fatal(cerr)
 	}
 	if err == nil {
@@ -1158,7 +1205,7 @@ func TestClosed(t *testing.T) {
 
 func TestWrapRejectsBadParams(t *testing.T) {
 	ctx := context.Background()
-	k, _ := rsa.GenerateKey(rand.Reader, 1024)
+	k, _ := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // a 1024-bit key that Wrap must refuse
 	der, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 	small := base64.StdEncoding.EncodeToString(der)
 	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -1218,7 +1265,7 @@ func TestHardwareTPM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open %s: %v", dev, err)
 	}
-	defer tp.Close()
+	defer closeOrFatal(t, tp)
 	info := nodeInfo(t, tp)
 	ctx := context.Background()
 	req := slotReq(info)
@@ -1227,16 +1274,16 @@ func TestHardwareTPM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wrap: %v", err)
 	}
-	if got, err := tp.Slot().Unwrap(ctx, req, wrapped, nil); err != nil || !bytes.Equal(got, secret) {
-		t.Fatalf("Unwrap = %x, %v", got, err)
+	if got, unwrapErr := tp.Slot().Unwrap(ctx, req, wrapped, nil); unwrapErr != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("Unwrap = %x, %v", got, unwrapErr)
 	}
 	hreq := hybridReq(info)
 	hybrid, err := PublicSlot().Wrap(ctx, hreq, secret, nil)
 	if err != nil {
 		t.Fatalf("hybrid Wrap: %v", err)
 	}
-	if got, err := tp.Slot().Unwrap(ctx, hreq, hybrid, nil); err != nil || !bytes.Equal(got, secret) {
-		t.Fatalf("hybrid Unwrap = %x, %v", got, err)
+	if got, unwrapErr := tp.Slot().Unwrap(ctx, hreq, hybrid, nil); unwrapErr != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("hybrid Unwrap = %x, %v", got, unwrapErr)
 	}
 	att, err := tp.Attester().Attest(ctx, []byte("nonce"))
 	if err != nil {

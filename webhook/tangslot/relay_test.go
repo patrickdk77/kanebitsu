@@ -33,14 +33,20 @@ func relayServer(t *testing.T, inputsHeader string, status int) (*httptest.Serve
 	seen := &relaySeen{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+api.WebhookPathChallenge, func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(api.ChallengeResponse{Nonce: []byte("nonce-0123456789"), Expires: time.Now().Add(time.Minute)})
+		if err := json.NewEncoder(w).Encode(api.ChallengeResponse{Nonce: []byte("nonce-0123456789"), Expires: time.Now().Add(time.Minute)}); err != nil {
+			t.Error(err)
+		}
 	})
 	mux.HandleFunc("POST /rec/{kid}", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		unlock := r.Header.Get(api.WebhookHeaderUnlock)
 		raw, _ := base64.StdEncoding.DecodeString(unlock)
 		var uc map[string]any
-		_ = json.Unmarshal(raw, &uc)
+		if unlock != "" {
+			if err := json.Unmarshal(raw, &uc); err != nil {
+				t.Error(err)
+			}
+		}
 		seen.mu.Lock()
 		seen.unlock, seen.body, seen.uc = unlock, body, uc
 		seen.mu.Unlock()
@@ -57,7 +63,9 @@ func relayServer(t *testing.T, inputsHeader string, status int) (*httptest.Serve
 		if inputsHeader != "" {
 			w.Header().Set(api.WebhookHeaderInputs, inputsHeader)
 		}
-		_, _ = w.Write(out)
+		if _, err := w.Write(out); err != nil { //nolint:gosec // the fake Tang writes a JWK as application/jose+json, not HTML
+			t.Error(err)
+		}
 	})
 	es := httptest.NewServer(mux)
 	t.Cleanup(es.Close)

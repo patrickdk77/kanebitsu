@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -90,13 +91,15 @@ func bindAttrs(readonly bool) uint64 {
 }
 
 // The flags are set before move_mount, so every propagated copy starts with them.
-func (m TmpfsMounter) Bind(source, target string, readonly bool) error {
+func (m TmpfsMounter) Bind(source, target string, readonly bool) (err error) {
 	sys := m.calls()
 	fd, err := sys.OpenTree(unix.AT_FDCWD, source, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
 	if err != nil {
 		return fmt.Errorf("clone mount %s: %w", source, err)
 	}
-	defer sys.Close(fd)
+	defer func() {
+		err = errors.Join(err, sys.Close(fd))
+	}()
 	attr := unix.MountAttr{Attr_set: bindAttrs(readonly)}
 	if err := sys.MountSetattr(fd, "", unix.AT_EMPTY_PATH, &attr); err != nil {
 		return fmt.Errorf("set attributes on the clone of %s: %w", source, err)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -57,10 +58,13 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) (err error) {
 		return err
 	}
 	tmp := f.Name()
+	closed, renamed := false, false
 	defer func() {
-		if err != nil {
-			f.Close()
-			os.Remove(tmp)
+		if err != nil && !renamed {
+			if !closed {
+				err = errors.Join(err, f.Close())
+			}
+			err = errors.Join(err, os.Remove(tmp))
 		}
 	}()
 	if err = f.Chmod(mode); err != nil {
@@ -72,17 +76,21 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) (err error) {
 	if err = f.Sync(); err != nil {
 		return err
 	}
+	closed = true
 	if err = f.Close(); err != nil {
 		return err
 	}
 	if err = os.Rename(tmp, path); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
+	renamed = true
+	d, err := os.Open(filepath.Clean(dir))
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() {
+		err = errors.Join(err, d.Close())
+	}()
 	return d.Sync()
 }
 
@@ -100,10 +108,14 @@ func (p *Plugin) extend(cur, push []api.SignedRecord) ([]api.SignedRecord, error
 	if first.Generation == 0 {
 		return nil, errorf(http.StatusBadRequest, "record has generation 0")
 	}
-	if first.Generation-1 > uint64(len(cur)) {
+	skip := first.Generation - 1
+	if skip > uint64(len(cur)) {
 		return nil, errorf(http.StatusConflict, "push starts at generation %d but the stored chain ends at %d", first.Generation, len(cur))
 	}
-	start := int(first.Generation - 1)
+	if skip > math.MaxInt {
+		return nil, errorf(http.StatusBadRequest, "record generation %d is out of range", first.Generation)
+	}
+	start := int(skip)
 	for i, r := range push {
 		idx := start + i
 		if idx < len(cur) && !bytes.Equal(cur[idx].Body, r.Body) {
@@ -165,7 +177,7 @@ func (p *Plugin) Push(records []api.SignedRecord) (bool, error) {
 		}
 		next = cur
 	}
-	if err := p.checkArchives(next); err != nil {
+	if err = p.checkArchives(next); err != nil {
 		return false, errorf(http.StatusBadRequest, "%v", err)
 	}
 	rec, err := p.verify(next)
@@ -234,7 +246,7 @@ func (p *Plugin) checkArchives(chain []api.SignedRecord) error {
 		}
 		if err != nil {
 			p.log.Warn("refused push: archived key does not open", "key", e.ID, "wrappedBy", e.Archive.WrappedBy, "error", err)
-			return fmt.Errorf("archived key %s does not open with key %s: %v", e.ID, e.Archive.WrappedBy, err)
+			return fmt.Errorf("archived key %s does not open with key %s: %w", e.ID, e.Archive.WrappedBy, err)
 		}
 	}
 	return nil
@@ -325,7 +337,7 @@ func peerURL(peer, path string) string {
 	return strings.TrimRight(peer, "/") + path
 }
 
-func (p *Plugin) fetchChain(ctx context.Context, peer string) ([]api.SignedRecord, error) {
+func (p *Plugin) fetchChain(ctx context.Context, peer string) (_ []api.SignedRecord, err error) {
 	if p.peerClient == nil {
 		return nil, errNoPeerTLS
 	}
@@ -337,7 +349,9 @@ func (p *Plugin) fetchChain(ctx context.Context, peer string) ([]api.SignedRecor
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
@@ -402,7 +416,7 @@ func (p *Plugin) forwardTo(peer string, chain []api.SignedRecord) {
 	}
 }
 
-func (p *Plugin) pushTo(ctx context.Context, peer string, chain []api.SignedRecord) error {
+func (p *Plugin) pushTo(ctx context.Context, peer string, chain []api.SignedRecord) (err error) {
 	if p.peerClient == nil {
 		return permanentError{errNoPeerTLS}
 	}
@@ -419,7 +433,9 @@ func (p *Plugin) pushTo(ctx context.Context, peer string, chain []api.SignedReco
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
 	if resp.StatusCode/100 == 2 {
 		return nil
 	}

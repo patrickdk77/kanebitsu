@@ -7,7 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	_ "crypto/sha1"
+	_ "crypto/sha1" //nolint:gosec // Tang and clevis use SHA-1 JWK thumbprints
 	_ "crypto/sha256"
 	_ "crypto/sha512"
 	"encoding/base64"
@@ -15,6 +15,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"slices"
 
 	"filippo.io/nistec"
@@ -200,7 +202,7 @@ func SignAdvertisement(payload []byte, signers []*ecdsa.PrivateKey) ([]byte, err
 }
 
 func ParseAdvertisement(b []byte) (*Advertisement, error) {
-	jws, err := jose.ParseSigned(string(b), []jose.SignatureAlgorithm{jose.ES512})
+	jws, err := jose.ParseSignedJSON(string(b), []jose.SignatureAlgorithm{jose.ES512})
 	if err != nil {
 		return nil, fmt.Errorf("advertisement: %w", err)
 	}
@@ -321,20 +323,40 @@ func Unblind(resp, server *ecdsa.PublicKey, t []byte) ([]byte, error) {
 	return z.BytesX()
 }
 
-func lengthPrefixed(b []byte) []byte {
-	out := binary.BigEndian.AppendUint32(nil, uint32(len(b)))
-	return append(out, b...)
+func lengthPrefixed(b []byte) ([]byte, error) {
+	n := len(b)
+	if n > math.MaxUint32 {
+		return nil, fmt.Errorf("tang: field of %d bytes is too long", n)
+	}
+	out := binary.BigEndian.AppendUint32(nil, uint32(n))
+	return append(out, b...), nil
 }
 
 // DeriveECDHES is the JWA ECDH-ES Concat KDF (RFC 7518 section 4.6.2) over
 // an already computed shared x coordinate.
-func DeriveECDHES(z []byte, enc string, apu, apv []byte, size int) []byte {
-	r := josecipher.NewConcatKDF(crypto.SHA256, z,
-		lengthPrefixed([]byte(enc)), lengthPrefixed(apu), lengthPrefixed(apv),
+func DeriveECDHES(z []byte, enc string, apu, apv []byte, size int) ([]byte, error) {
+	if size < 0 || size > math.MaxUint32/8 {
+		return nil, fmt.Errorf("tang: key size %d is out of range", size)
+	}
+	algID, err := lengthPrefixed([]byte(enc))
+	if err != nil {
+		return nil, err
+	}
+	partyU, err := lengthPrefixed(apu)
+	if err != nil {
+		return nil, err
+	}
+	partyV, err := lengthPrefixed(apv)
+	if err != nil {
+		return nil, err
+	}
+	r := josecipher.NewConcatKDF(crypto.SHA256, z, algID, partyU, partyV,
 		binary.BigEndian.AppendUint32(nil, uint32(size)*8), nil)
 	key := make([]byte, size)
-	_, _ = r.Read(key)
-	return key
+	if _, err = io.ReadFull(r, key); err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 func GenerateKey(alg string) (*Key, error) {

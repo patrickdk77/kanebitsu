@@ -127,13 +127,14 @@ Keep the file on the admin's own machine, never on a master. Anyone who can read
 
 ## age slot
 
-Policy leaf `age:RECIPIENT`, stored as `params.recipient`. The slot accepts:
+Policy leaf `age:RECIPIENT`, stored as `params.recipient`. The slot wraps to two kinds of recipient:
 
-- native X25519 recipients, `age1...`
-- native post-quantum hybrid recipients, `age1pq1...`
+- native post-quantum hybrid recipients, `age1pq1...`, the kind `age-keygen` from age 1.4.0 makes by default
 - plugin recipients, `age1NAME1...`, for example `age1yubikey1...` from age-plugin-yubikey
 
-Use `age1pq1...` recipients for new slots. `age-keygen` from age 1.4.0 makes that kind of key pair by default, and `-pq=false` makes a classic X25519 one instead. X25519 and plugin recipients are classical, and age-plugin-yubikey is one of them. If an admin needs a hardware token, put its slot in a group that also needs a post-quantum slot, so breaking the classical one alone opens nothing.
+A native X25519 recipient, `age1...` without a plugin name, is not post-quantum, and kanebitsu refuses it for a new slot with `X25519 age recipients (age1...) are not post-quantum: use an age1pq1 recipient`. The keyring's policy parser refuses it first. `kanebitsu init`, `key stage` and `slot add` stop before they send the proposal, the plugin answers such a proposal with 400, and `record sign` refuses a record that adds one. The slot's wrap refuses it as well. An age slot already wrapped to an X25519 recipient still opens, because `AgeDecrypt` still reads `AGE-SECRET-KEY-1...` identities.
+
+Plugin recipients are classical, and age-plugin-yubikey is one of them. If an admin needs a hardware token, put its slot in a group that also needs a post-quantum slot, so breaking the classical one alone opens nothing.
 
 Wrap encrypts `uint16be(len(aad)) || aad || share` to the recipient. The wrapped bytes are a binary age file without armor. A plugin recipient runs `age-plugin-NAME` from `PATH` on the node that handles the proposal, so install the plugin binary on every master before you stage a key or add a slot that uses one. age-plugin-yubikey wraps without the token present. A plugin that asks for input during wrap fails, because the service has no terminal.
 

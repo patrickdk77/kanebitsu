@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"math/big"
 	"net/http"
@@ -208,10 +209,9 @@ func TestAzureKVSlotRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	aad := req.AAD()
-	want := append([]byte{byte(len(aad) >> 8), byte(len(aad))}, aad...)
-	want = append(want, secret...)
-	if !bytes.Equal(f.lastWrap, want) {
-		t.Fatalf("wrapKey plaintext %q, want %q", f.lastWrap, want)
+	want := append(bytes.Clone(aad), secret...)
+	if len(f.lastWrap) < 2 || int(binary.BigEndian.Uint16(f.lastWrap)) != len(aad) || !bytes.Equal(f.lastWrap[2:], want) {
+		t.Fatalf("wrapKey plaintext %q, want the AAD length %d, the AAD and the secret", f.lastWrap, len(aad))
 	}
 	got, err := s.Unwrap(ctx, req, w, nil)
 	if err != nil || !bytes.Equal(got, secret) {
@@ -236,7 +236,7 @@ func TestAzureKVSlotAADEnforced(t *testing.T) {
 	} {
 		r := azureRequest()
 		mod(&r)
-		if got, err := s.Unwrap(ctx, r, w, nil); err == nil {
+		if got, unwrapErr := s.Unwrap(ctx, r, w, nil); unwrapErr == nil {
 			t.Errorf("%s changed: unwrapped %q", name, got)
 		}
 	}
@@ -639,8 +639,8 @@ func TestAzureKVSDKA256GCMRequests(t *testing.T) {
 				errResp.SetResponseError(http.StatusBadRequest, "BadParameter")
 				return
 			}
-			pt, err := g.Open(nil, p.IV, append(bytes.Clone(p.Value), p.AuthenticationTag...), p.AdditionalAuthenticatedData)
-			if err != nil {
+			pt, openErr := g.Open(nil, p.IV, append(bytes.Clone(p.Value), p.AuthenticationTag...), p.AdditionalAuthenticatedData)
+			if openErr != nil {
 				errResp.SetResponseError(http.StatusBadRequest, "BadParameter")
 				return
 			}
@@ -662,10 +662,10 @@ func TestAzureKVSDKA256GCMRequests(t *testing.T) {
 	if err != nil || len(iv) != 12 || len(tag) != 16 || len(ct) != 5 {
 		t.Fatalf("encrypt: iv %d tag %d ct %d %v", len(iv), len(tag), len(ct), err)
 	}
-	if pt, err := c.Decrypt(ctx, id, iv, ct, tag, []byte("aad1")); err != nil || string(pt) != "plain" {
-		t.Fatalf("decrypt: %q %v", pt, err)
+	if pt, decErr := c.Decrypt(ctx, id, iv, ct, tag, []byte("aad1")); decErr != nil || string(pt) != "plain" {
+		t.Fatalf("decrypt: %q %v", pt, decErr)
 	}
-	if _, err := c.Decrypt(ctx, id, iv, ct, tag, []byte("aad2")); err == nil {
+	if _, err = c.Decrypt(ctx, id, iv, ct, tag, []byte("aad2")); err == nil {
 		t.Fatal("decrypt with another AAD succeeded")
 	}
 

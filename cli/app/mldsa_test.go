@@ -54,7 +54,9 @@ func TestMLDSAKeygenAndPubkey(t *testing.T) {
 		t.Fatalf("key file mode %o", m)
 	}
 	var gen api.SignerKey
-	json.Unmarshal([]byte(r.out), &gen)
+	if jerr := json.Unmarshal([]byte(r.out), &gen); jerr != nil {
+		t.Fatal(jerr)
+	}
 	raw, err := base64.StdEncoding.DecodeString(gen.Public)
 	if err != nil || len(raw) != mldsa.MLDSA65().PublicKeySize() {
 		t.Fatalf("public key: %d bytes, %v", len(raw), err)
@@ -71,12 +73,16 @@ func TestMLDSAKeygenAndPubkey(t *testing.T) {
 
 	r = runCLI(t, d, "--signer-mldsa-key-file", path, "signer", "pubkey")
 	var k api.SignerKey
-	json.Unmarshal([]byte(r.out), &k)
+	if jerr := json.Unmarshal([]byte(r.out), &k); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if r.code != 0 || k != gen {
 		t.Fatalf("pubkey: %s %+v, want %+v", r.err, k, gen)
 	}
 	r = runCLI(t, d, "--signer-mldsa-key-file", path, "--signer-id", "alice", "signer", "pubkey")
-	json.Unmarshal([]byte(r.out), &k)
+	if jerr := json.Unmarshal([]byte(r.out), &k); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if r.code != 0 || k.ID != "alice" || k.Public != gen.Public {
 		t.Fatalf("pubkey with id: %s %+v", r.err, k)
 	}
@@ -84,13 +90,15 @@ func TestMLDSAKeygenAndPubkey(t *testing.T) {
 		t.Fatalf("keyring refuses the signer key: %v", err)
 	}
 
-	before, _ := os.ReadFile(path)
+	before := readTestFile(t, path)
 	r = runCLI(t, d, "signer", "keygen", "--type", "mldsa", "--out", path)
-	after, _ := os.ReadFile(path)
+	after := readTestFile(t, path)
 	if r.code == 0 || string(before) != string(after) {
 		t.Fatalf("keygen overwrote %s: %d %s", path, r.code, r.err)
 	}
-	os.WriteFile(filepath.Join(dir, "bad.mldsa"), []byte("not a key"), 0o600)
+	if ferr := os.WriteFile(filepath.Join(dir, "bad.mldsa"), []byte("not a key"), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	r = runCLI(t, d, "--signer-mldsa-key-file", filepath.Join(dir, "bad.mldsa"), "signer", "pubkey")
 	if r.code == 0 || !strings.Contains(r.err, "PEM") {
 		t.Fatalf("bad key file: %d %s", r.code, r.err)
@@ -104,7 +112,9 @@ func TestMLDSARecordsVerify(t *testing.T) {
 	_, carol := keygen(t, dir, "carol")
 	ss := api.SignerSet{Threshold: 2, Keys: []api.SignerKey{alice, bob, carol}}
 	ssFile := filepath.Join(dir, "signers.json")
-	os.WriteFile(ssFile, must(json.Marshal(ss)), 0o600)
+	if ferr := os.WriteFile(ssFile, must(json.Marshal(ss)), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	trustSigners(t, ss)
 
 	var mu sync.Mutex
@@ -115,22 +125,26 @@ func TestMLDSARecordsVerify(t *testing.T) {
 		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == api.AdminPathChain:
-			writeJSON(w, api.ChainResponse{Chain: chain})
+			writeJSON(t, w, api.ChainResponse{Chain: chain})
 		case r.Method == http.MethodPost && r.URL.Path == api.AdminPathPropose:
 			var req api.ProposeRequest
-			json.NewDecoder(r.Body).Decode(&req)
+			if jerr := json.NewDecoder(r.Body).Decode(&req); jerr != nil {
+				t.Error(jerr)
+			}
 			if req.Action != api.ProposeInit || req.Signers == nil {
 				http.Error(w, "init only", 400)
 				return
 			}
 			rec := validRecord(*req.Signers)
 			body, _ := keyring.EncodeRecord(&rec)
-			writeJSON(w, api.ProposeResponse{Record: rec, Signed: api.SignedRecord{Body: body}})
+			writeJSON(t, w, api.ProposeResponse{Record: rec, Signed: api.SignedRecord{Body: body}})
 		case r.Method == http.MethodPost && r.URL.Path == api.AdminPathChain:
 			var push api.ChainPush
-			json.NewDecoder(r.Body).Decode(&push)
+			if jerr := json.NewDecoder(r.Body).Decode(&push); jerr != nil {
+				t.Error(jerr)
+			}
 			if _, pushErr = keyring.VerifyChain(ss, push.Records, &memGeneration{}); pushErr != nil {
-				http.Error(w, pushErr.Error(), 409)
+				http.Error(w, pushErr.Error(), http.StatusConflict)
 				return
 			}
 			chain = push.Records

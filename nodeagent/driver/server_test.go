@@ -25,19 +25,29 @@ func TestServerOverUnixSocket(t *testing.T) {
 	h := newHarness(t)
 	h.d.accounts = panicAccounts{}
 	endpoint := "unix://" + filepath.Join(t.TempDir(), "plugin", "csi.sock")
-	lis, err := Listen(endpoint)
+	lis, err := Listen(t.Context(), endpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := NewServer(h.d, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	go srv.Serve(lis)
-	defer srv.Stop()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(lis) }()
+	defer func() {
+		srv.Stop()
+		if serr := <-serveErr; serr != nil {
+			t.Error(serr)
+		}
+	}()
 
 	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() {
+		if cerr := conn.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -50,7 +60,7 @@ func TestServerOverUnixSocket(t *testing.T) {
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("publish with a panicking lookup: err = %v, want Internal", err)
 	}
-	if _, err := node.NodeGetCapabilities(ctx, &csi.NodeGetCapabilitiesRequest{}); err != nil {
+	if _, err = node.NodeGetCapabilities(ctx, &csi.NodeGetCapabilitiesRequest{}); err != nil {
 		t.Fatalf("server unusable after a panic: %v", err)
 	}
 	_, err = node.NodeStageVolume(ctx, &csi.NodeStageVolumeRequest{})
@@ -58,13 +68,13 @@ func TestServerOverUnixSocket(t *testing.T) {
 		t.Errorf("NodeStageVolume: err = %v, want Unimplemented", err)
 	}
 
-	l2, err := Listen(endpoint)
+	l2, err := Listen(t.Context(), endpoint)
 	if err != nil {
 		t.Errorf("second Listen on a stale socket: %v", err)
-	} else {
-		l2.Close()
+	} else if cerr := l2.Close(); cerr != nil {
+		t.Error(cerr)
 	}
-	if _, err := Listen("tcp://192.0.2.1:1"); err == nil {
+	if _, err := Listen(t.Context(), "tcp://192.0.2.1:1"); err == nil {
 		t.Errorf("tcp endpoint accepted")
 	}
 }

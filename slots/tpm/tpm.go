@@ -90,8 +90,7 @@ func Open(cfg Config) (*TPM, error) {
 	}
 	t, err := OpenTransport(cfg, tc)
 	if err != nil {
-		tc.Close()
-		return nil, err
+		return nil, errors.Join(err, tc.Close())
 	}
 	t.closer = tc
 	return t, nil
@@ -109,8 +108,7 @@ func OpenTransport(cfg Config, tp transport.TPM) (*TPM, error) {
 		return nil, err
 	}
 	if err := t.loadOrCreateKeys(cfg.StateDir); err != nil {
-		t.flush(t.srk.Handle)
-		return nil, err
+		return nil, errors.Join(err, t.flush(t.srk.Handle))
 	}
 	return t, nil
 }
@@ -175,8 +173,7 @@ func (t *TPM) createSRK() error {
 	t.srk = tpm2.NamedHandle{Handle: rsp.ObjectHandle, Name: rsp.Name}
 	pub, err := rsp.OutPublic.Contents()
 	if err != nil {
-		t.flush(rsp.ObjectHandle)
-		return fmt.Errorf("tpm: storage key public: %w", err)
+		return errors.Join(fmt.Errorf("tpm: storage key public: %w", err), t.flush(rsp.ObjectHandle))
 	}
 	t.srkPub = *pub
 	return nil
@@ -189,11 +186,11 @@ func (t *TPM) flush(h tpm2.TPMHandle) error {
 
 func (t *TPM) loadOrCreateKeys(dir string) error {
 	path := filepath.Join(dir, StateFile)
-	b, err := os.ReadFile(path)
+	b, err := readInDir(dir, StateFile)
 	var st keyState
 	switch {
 	case err == nil:
-		if err := json.Unmarshal(b, &st); err != nil {
+		if err = json.Unmarshal(b, &st); err != nil {
 			return fmt.Errorf("tpm: parse %s: %w", path, err)
 		}
 		if st.Version != stateVersion {
@@ -207,7 +204,7 @@ func (t *TPM) loadOrCreateKeys(dir string) error {
 		if err != nil {
 			return err
 		}
-		if err := writeState(dir, path, st); err != nil {
+		if err = writeState(dir, path, st); err != nil {
 			return err
 		}
 	default:
@@ -229,19 +226,19 @@ func (t *TPM) loadOrCreateKeys(dir string) error {
 	}
 	policy := wrapPub.AuthPolicy.Buffer
 	if st.KEM == nil {
-		kb, err := t.createKEM(policy)
-		if err != nil {
-			return fmt.Errorf("tpm: create ML-KEM key: %w", err)
+		kb, kerr := t.createKEM(policy)
+		if kerr != nil {
+			return fmt.Errorf("tpm: create ML-KEM key: %w", kerr)
 		}
 		st.KEM = &kb
-		if err := writeState(dir, path, st); err != nil {
+		if err = writeState(dir, path, st); err != nil {
 			return err
 		}
 	}
-	if _, err := t.checkKey(st.KEM.keyBlob, "ML-KEM sealed", func(*tpm2.TPMTPublic) tpm2.TPMTPublic { return sealTemplate(policy) }); err != nil {
+	if _, err = t.checkKey(st.KEM.keyBlob, "ML-KEM sealed", func(*tpm2.TPMTPublic) tpm2.TPMTPublic { return sealTemplate(policy) }); err != nil {
 		return err
 	}
-	if _, err := mlkem.NewEncapsulationKey768(st.KEM.EncapsulationKey); err != nil {
+	if _, err = mlkem.NewEncapsulationKey768(st.KEM.EncapsulationKey); err != nil {
 		return fmt.Errorf("tpm: ML-KEM encapsulation key in %s: %w", path, err)
 	}
 	t.wrap, t.ak, t.kem = st.Wrap, st.AK, *st.KEM
@@ -315,13 +312,17 @@ func (t *TPM) createKey(tmpl tpm2.TPMTPublic) (keyBlob, error) {
 	return keyBlob{Public: tpm2.Marshal(rsp.OutPublic), Private: tpm2.Marshal(rsp.OutPrivate)}, nil
 }
 
-func (t *TPM) pcrPolicyDigest() ([]byte, error) {
+func (t *TPM) pcrPolicyDigest() (_ []byte, err error) {
 	sess, closeSess, err := tpm2.PolicySession(t.tpm, tpm2.TPMAlgSHA256, 16, tpm2.Trial())
 	if err != nil {
 		return nil, fmt.Errorf("tpm: trial session: %w", err)
 	}
-	defer closeSess()
-	if _, err := (tpm2.PolicyPCR{PolicySession: sess.Handle(), Pcrs: pcrSelection(t.pcrs)}).Execute(t.tpm); err != nil {
+	defer func() {
+		if cerr := closeSess(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("tpm: close trial session: %w", cerr))
+		}
+	}()
+	if _, err = (tpm2.PolicyPCR{PolicySession: sess.Handle(), Pcrs: pcrSelection(t.pcrs)}).Execute(t.tpm); err != nil {
 		return nil, fmt.Errorf("tpm: trial PolicyPCR: %w", err)
 	}
 	rsp, err := tpm2.PolicyGetDigest{PolicySession: sess.Handle()}.Execute(t.tpm)
@@ -379,8 +380,19 @@ func writeState(dir, path string, st keyState) error {
 	return writeFileAtomic(dir, path, append(b, '\n'), "key state")
 }
 
-func writeFileAtomic(dir, path string, b []byte, what string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+func readInDir(dir, name string) (b []byte, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return root.ReadFile(name)
+}
+
+func writeFileAtomic(dir, path string, b []byte, what string) (err error) {
+	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("tpm: create state dir: %w", err)
 	}
 	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp*")
@@ -388,26 +400,30 @@ func writeFileAtomic(dir, path string, b []byte, what string) error {
 		return fmt.Errorf("tpm: write %s: %w", what, err)
 	}
 	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := f.Write(b); err != nil {
-		f.Close()
+	defer func() {
+		if rerr := os.Remove(tmp); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			err = errors.Join(err, rerr)
+		}
+	}()
+	if _, err = f.Write(b); err != nil {
+		return errors.Join(fmt.Errorf("tpm: write %s: %w", what, err), f.Close())
+	}
+	if err = f.Sync(); err != nil {
+		return errors.Join(fmt.Errorf("tpm: write %s: %w", what, err), f.Close())
+	}
+	if err = f.Close(); err != nil {
 		return fmt.Errorf("tpm: write %s: %w", what, err)
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
+	if err = os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("tpm: write %s: %w", what, err)
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("tpm: write %s: %w", what, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("tpm: write %s: %w", what, err)
-	}
-	d, err := os.Open(dir)
+	d, err := os.Open(filepath.Clean(dir))
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() {
+		err = errors.Join(err, d.Close())
+	}()
 	return d.Sync()
 }
 

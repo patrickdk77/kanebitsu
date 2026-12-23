@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"os"
@@ -59,35 +60,55 @@ func handshake(t *testing.T, sc, cc *tls.Config) (tls.ConnectionState, error, er
 	t.Helper()
 	sc = sc.Clone()
 	sc.SessionTicketsDisabled = true
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	errc := make(chan error, 1)
+	defer func() {
+		if cerr := ln.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
+	type result struct{ handshake, close error }
+	resc := make(chan result, 1)
 	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			errc <- err
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			resc <- result{handshake: aerr}
 			return
 		}
-		defer c.Close()
-		c.SetDeadline(time.Now().Add(10 * time.Second))
-		errc <- tls.Server(c, sc).Handshake()
+		herr := c.SetDeadline(time.Now().Add(10 * time.Second))
+		if herr == nil {
+			herr = tls.Server(c, sc).HandshakeContext(t.Context())
+		}
+		resc <- result{handshake: herr, close: c.Close()}
 	}()
-	raw, err := net.Dial("tcp", ln.Addr().String())
+	var d net.Dialer
+	raw, err := d.DialContext(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer raw.Close()
-	raw.SetDeadline(time.Now().Add(10 * time.Second))
-	cli := tls.Client(raw, cc)
-	cerr := cli.Handshake()
-	if cerr != nil {
-		raw.Close()
+	if err = raw.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(errors.Join(err, raw.Close()))
 	}
-	serr := <-errc
-	return cli.ConnectionState(), serr, cerr
+	cli := tls.Client(raw, cc)
+	cerr := cli.HandshakeContext(t.Context())
+	if cerr != nil {
+		if err = raw.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	res := <-resc
+	if res.close != nil {
+		t.Error(res.close)
+	}
+	if cerr == nil {
+		if err = raw.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	return cli.ConnectionState(), res.handshake, cerr
 }
 
 func TestMutualMLDSA(t *testing.T) {
@@ -222,10 +243,10 @@ func TestIssueChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := Issue(caCert, caKey, Request{CommonName: "x", Validity: time.Hour}); err == nil {
+	if _, _, err = Issue(caCert, caKey, Request{CommonName: "x", Validity: time.Hour}); err == nil {
 		t.Fatal("leaf without usage was issued")
 	}
-	if _, _, err := Issue(caCert, caKey, Request{Server: true, Validity: time.Hour}); err == nil {
+	if _, _, err = Issue(caCert, caKey, Request{Server: true, Validity: time.Hour}); err == nil {
 		t.Fatal("leaf without common name was issued")
 	}
 	leafCert, leafKey, err := Issue(caCert, caKey, Request{CommonName: "x", Server: true, Validity: time.Hour})

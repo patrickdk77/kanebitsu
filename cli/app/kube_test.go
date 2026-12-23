@@ -29,7 +29,7 @@ import (
 
 func TestRewriteCommand(t *testing.T) {
 	isolate(t)
-	var objs []runtime.Object
+	objs := make([]runtime.Object, 0, 6)
 	for i := range 6 {
 		u := &unstructured.Unstructured{}
 		u.SetAPIVersion("v1")

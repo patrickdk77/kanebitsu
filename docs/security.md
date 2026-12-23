@@ -142,11 +142,11 @@ A webhook client that checks the server against the system roots is the one exce
 | relayed admin inputs | Sealed to the node with the tpm hybrid format, RSA-OAEP plus ML-KEM-768. The CLI refuses to relay to a node without an ML-KEM key. |
 | signers | `mldsa` key files, AWS KMS keys with key spec `ML_DSA_65`, and Cloud KMS keys with `PQ_SIGN_ML_DSA_44`, `_65` or `_87`. Each signs `SHA-512(namespace + "\x00" + message)` with pure ML-DSA. |
 | cloud slots | awskms and gcpkms use symmetric KMS keys. azurekv on a Managed HSM AES key uses A256GCM. |
-| age slots | `age1pq1` recipients combine ML-KEM-768 with X25519. |
+| age slots | `age1pq1` recipients combine ML-KEM-768 with X25519. New age slots refuse plain X25519 `age1` recipients. |
 | password slots | Argon2id and AES-256-GCM, both symmetric. |
 | the keyring itself | AES-256-GCM, HKDF-SHA256, HMAC-SHA256 and SHA-512. |
 
-A `tpm` slot made before its node had an ML-KEM key stays RSA-only until you remove it and add it again. The RSA-only copy stays in the chain history, so only a new key leaves it behind for good.
+A `tpm` slot made before its node had an ML-KEM key stays RSA-only until you remove it and add it again. The RSA-only copy stays in the chain history, so only a new key leaves it behind for good. An age slot already wrapped to a plain X25519 recipient still opens, and it stays classical the same way.
 
 ### What stays classical, and why
 

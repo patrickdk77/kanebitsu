@@ -14,6 +14,8 @@ import (
 	"github.com/patrickdk77/kanebitsu/cli/adminclient"
 )
 
+const noneText = "none"
+
 func (a *App) recordCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "record", Short: "Show, verify, sign and push keyring records"}
 
@@ -35,7 +37,9 @@ func (a *App) recordCmd() *cobra.Command {
 				return err
 			}
 			if len(chain) == 0 {
-				fmt.Fprintln(a.deps.Stdout, "the chain is empty")
+				if _, werr := fmt.Fprintln(a.deps.Stdout, "the chain is empty"); werr != nil {
+					return werr
+				}
 				return nil
 			}
 			if !all {
@@ -63,13 +67,14 @@ func (a *App) recordCmd() *cobra.Command {
 			if len(chain) == 0 {
 				return fmt.Errorf("the chain is empty")
 			}
-			bootstrap, source := api.SignerSet{}, "bootstrapSigners"
+			var bootstrap api.SignerSet
+			source := "bootstrapSigners"
 			if a.cfg.BootstrapSigners != nil {
 				bootstrap = *a.cfg.BootstrapSigners
 			} else {
-				first, err := a.deps.Keyring.DecodeRecord(chain[0].Body)
-				if err != nil {
-					return fmt.Errorf("record 1: %w", err)
+				first, derr := a.deps.Keyring.DecodeRecord(chain[0].Body)
+				if derr != nil {
+					return fmt.Errorf("record 1: %w", derr)
 				}
 				bootstrap, source = first.Signers, "record 1's own signer set"
 			}
@@ -80,8 +85,10 @@ func (a *App) recordCmd() *cobra.Command {
 			if err := a.checkGeneration(chain, rec); err != nil {
 				return err
 			}
-			fmt.Fprintf(a.deps.Stdout, "chain ok: %d records, cluster %s, generation %d, active %s, record 1 checked against %s\n",
-				len(chain), rec.Cluster, rec.Generation, activeKey(rec), source)
+			if _, werr := fmt.Fprintf(a.deps.Stdout, "chain ok: %d records, cluster %s, generation %d, active %s, record 1 checked against %s\n",
+				len(chain), rec.Cluster, rec.Generation, activeKey(rec), source); werr != nil {
+				return werr
+			}
 			return nil
 		},
 	}
@@ -106,13 +113,13 @@ func (a *App) recordCmd() *cobra.Command {
 					return fmt.Errorf("the chain to compare %s with: %w", args[0], err)
 				}
 			}
-			if _, err := a.verifiedRecord(chain); err != nil {
+			if _, err = a.verifiedRecord(chain); err != nil {
 				return fmt.Errorf("the chain to compare %s with: %w", args[0], err)
 			}
-			if err := a.checkRecordCluster(rec); err != nil {
+			if err = a.checkRecordCluster(rec); err != nil {
 				return fmt.Errorf("%s: %w", args[0], err)
 			}
-			if _, err := a.checkExtends(chain, sr.Body); err != nil {
+			if _, err = a.checkExtends(chain, sr.Body); err != nil {
 				return fmt.Errorf("%s: %w", args[0], err)
 			}
 			prev, err := a.newestRecord(chain)
@@ -127,7 +134,9 @@ func (a *App) recordCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("%s refused: %w", args[0], err)
 			}
-			a.printChanges(rec, changes)
+			if err = a.printChanges(rec, changes); err != nil {
+				return err
+			}
 			if err := a.addSignature(cmd.Context(), &sr); err != nil {
 				return err
 			}
@@ -138,7 +147,9 @@ func (a *App) recordCmd() *cobra.Command {
 			for i, s := range sr.Signatures {
 				ids[i] = s.SignerID
 			}
-			fmt.Fprintf(a.deps.Stdout, "signed %s: generation %d, signatures from %s\n", args[0], rec.Generation, strings.Join(ids, ", "))
+			if _, werr := fmt.Fprintf(a.deps.Stdout, "signed %s: generation %d, signatures from %s\n", args[0], rec.Generation, strings.Join(ids, ", ")); werr != nil {
+				return werr
+			}
 			return nil
 		},
 	}
@@ -160,14 +171,14 @@ func (a *App) recordCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if _, err := a.verifiedRecord(chain); err != nil {
+				if _, err = a.verifiedRecord(chain); err != nil {
 					return err
 				}
 				rec, err := a.checkExtends(chain, sr.Body)
 				if err != nil {
 					return fmt.Errorf("%s: %w", args[0], err)
 				}
-				if err := a.checkRecordCluster(rec); err != nil {
+				if err = a.checkRecordCluster(rec); err != nil {
 					return fmt.Errorf("%s: %w", args[0], err)
 				}
 				trust, err := a.trustFor(chain, &rec.Signers)
@@ -181,7 +192,9 @@ func (a *App) recordCmd() *cobra.Command {
 				if err := c.Push(ctx, append(append([]api.SignedRecord{}, chain...), sr)); err != nil {
 					return err
 				}
-				fmt.Fprintf(a.deps.Stdout, "pushed generation %d to %s\n", rec.Generation, c.Name)
+				if _, werr := fmt.Fprintf(a.deps.Stdout, "pushed generation %d to %s\n", rec.Generation, c.Name); werr != nil {
+					return werr
+				}
 				return nil
 			})
 		},
@@ -240,9 +253,11 @@ func (a *App) printRecord(sr api.SignedRecord) error {
 	if signed == "" {
 		signed = "nobody"
 	}
-	fmt.Fprintf(a.deps.Stdout, "# generation %d, hash %s, signed by %s\n", rec.Generation, a.deps.Keyring.BodyHash(sr.Body), signed)
+	if _, werr := fmt.Fprintf(a.deps.Stdout, "# generation %d, hash %s, signed by %s\n", rec.Generation, a.deps.Keyring.BodyHash(sr.Body), signed); werr != nil {
+		return werr
+	}
 	var buf bytes.Buffer
-	if err := json.Indent(&buf, sr.Body, "", "  "); err != nil {
+	if err = json.Indent(&buf, sr.Body, "", "  "); err != nil {
 		return err
 	}
 	buf.WriteByte('\n')
@@ -256,5 +271,5 @@ func activeKey(r *api.Record) string {
 			return k.ID
 		}
 	}
-	return "none"
+	return noneText
 }

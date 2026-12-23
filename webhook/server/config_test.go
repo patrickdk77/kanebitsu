@@ -119,7 +119,7 @@ func TestParseConfig(t *testing.T) {
 	}
 
 	bad := map[string]string{
-		"unknown key":       strings.Replace(sampleConfig, "approval: manual", "aproval: manual", 1),
+		"unknown key":       strings.Replace(sampleConfig, "approval: manual", "approvals: manual", 1),
 		"approval value":    strings.Replace(sampleConfig, "approval: manual", "approval: maybe", 1),
 		"attest value":      strings.Replace(sampleConfig, "attest: required", "attest: tpm", 1),
 		"hold not string":   strings.Replace(sampleConfig, "hold: 15m", "hold: 900", 1),
@@ -390,12 +390,11 @@ func adminEndpoints(t *testing.T, cfg *Config, serverCA, adminCA *pki, adminCert
 
 	status := func(c *http.Client, method, path string) int {
 		t.Helper()
-		req, _ := http.NewRequest(method, ts.URL+path, bytes.NewReader(approval))
-		resp, err := c.Do(req)
+		resp, err := doRequest(t, c, method, ts.URL+path, "", bytes.NewReader(approval))
 		if err != nil {
 			return -1
 		}
-		resp.Body.Close()
+		closeBody(t, resp)
 		return resp.StatusCode
 	}
 	checks := []struct {
@@ -454,7 +453,9 @@ func TestMasterSource(t *testing.T) {
 			return
 		}
 		sawCN = r.TLS.PeerCertificates[0].Subject.CommonName
-		writeJSON(w, api.ChainResponse{Chain: c})
+		if werr := writeJSON(w, api.ChainResponse{Chain: c}); werr != nil {
+			t.Error(werr)
+		}
 	}))
 	tc, err := pqtls.ServerConfig(pqtls.Files{Cert: srvCert, Key: srvKey, CA: ca.caPath}, tls.RequireAndVerifyClientCert)
 	if err != nil {

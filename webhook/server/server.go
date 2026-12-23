@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -235,12 +236,16 @@ func (s *Server) handleAdv(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", tang.ContentTypeJWS)
-	_, _ = w.Write(adv)
+	if _, err := w.Write(adv); err != nil {
+		s.log.Warn("write advertisement", "remote", r.RemoteAddr, "err", err)
+	}
 }
 
 func (s *Server) handleKEM(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", tang.ContentTypeJWK)
-	_, _ = w.Write(s.opts.Keys.KEMPublic())
+	if _, err := w.Write(s.opts.Keys.KEMPublic()); err != nil {
+		s.log.Warn("write ML-KEM key", "remote", r.RemoteAddr, "err", err)
+	}
 }
 
 func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
@@ -251,7 +256,9 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	}
 	exp := s.now().Add(NonceTTL)
 	binary.BigEndian.PutUint64(nonce[nonceRandom:], uint64(exp.UnixNano()))
-	writeJSON(w, api.ChallengeResponse{Nonce: append(nonce, s.nonceMAC(nonce)...), Expires: exp})
+	if err := writeJSON(w, api.ChallengeResponse{Nonce: append(nonce, s.nonceMAC(nonce)...), Expires: exp}); err != nil {
+		s.log.Warn("write challenge", "remote", r.RemoteAddr, "err", err)
+	}
 }
 
 func (s *Server) nonceMAC(b []byte) []byte {
@@ -264,7 +271,11 @@ func (s *Server) checkNonce(nonce []byte) (time.Time, bool) {
 	if len(nonce) != nonceLen || !hmac.Equal(nonce[nonceRandom+8:], s.nonceMAC(nonce[:nonceRandom+8])) {
 		return time.Time{}, false
 	}
-	exp := time.Unix(0, int64(binary.BigEndian.Uint64(nonce[nonceRandom:])))
+	ns := binary.BigEndian.Uint64(nonce[nonceRandom:])
+	if ns > math.MaxInt64 {
+		return time.Time{}, false
+	}
+	exp := time.Unix(0, int64(ns))
 	if !s.now().Before(exp) {
 		return time.Time{}, false
 	}
@@ -386,7 +397,9 @@ func (s *Server) handleRec(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("recovery answered", "remote", r.RemoteAddr, "kid", kid, "node", info.Context.Node, "key", info.Context.KeyID, "slot", info.Context.SlotID, "attested", info.Attested, "hybrid", kemDK != nil, "inputs", len(inputs))
 	w.Header().Set("Content-Type", tang.ContentTypeJWK)
-	_, _ = w.Write(out)
+	if _, err := w.Write(out); err != nil {
+		s.log.Warn("write recovery response", "remote", r.RemoteAddr, "err", err)
+	}
 }
 
 func parseRecoveryRequest(body []byte) (*ecdsa.PublicKey, error) {
@@ -429,11 +442,11 @@ func (s *Server) checkRequest(r *http.Request, body []byte) (api.PendingUnlock, 
 		return info, errStatus(http.StatusBadRequest, "bad %s header", api.WebhookHeaderNonce)
 	}
 	var uc api.UnlockContext
-	if err := decodeHeaderJSON(unlockH, &uc); err != nil {
+	if err = decodeHeaderJSON(unlockH, &uc); err != nil {
 		return info, errStatus(http.StatusBadRequest, "bad %s header", api.WebhookHeaderUnlock)
 	}
 	var att api.Attestation
-	if err := decodeHeaderJSON(attH, &att); err != nil {
+	if err = decodeHeaderJSON(attH, &att); err != nil {
 		return info, errStatus(http.StatusBadRequest, "bad %s header", api.WebhookHeaderAttest)
 	}
 	info.Context = uc
@@ -601,7 +614,9 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Received.Before(out[j].Received) })
-	writeJSON(w, out)
+	if err := writeJSON(w, out); err != nil {
+		s.log.Warn("write pending list", "remote", r.RemoteAddr, "err", err)
+	}
 }
 
 func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
@@ -638,7 +653,7 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 		valid, errs = s.approvalSigners(rec.Signers, sa)
 	}
 	if len(valid) == 0 {
-		err := errors.Join(append([]error{errors.New("no valid signature from the signer set")}, errs...)...)
+		err = errors.Join(append([]error{errors.New("no valid signature from the signer set")}, errs...)...)
 		s.log.Warn("approval refused", "remote", r.RemoteAddr, "id", appr.ID, "err", err)
 		http.Error(w, "approval: "+err.Error(), http.StatusForbidden)
 		return
@@ -656,7 +671,7 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	if appr.Cluster != p.info.Context.Cluster || appr.RequestHash != p.info.RequestHash {
 		s.mu.Unlock()
-		err := fmt.Errorf("approval names cluster %q and request %q, pending request %s has cluster %q and request %q", appr.Cluster, appr.RequestHash, appr.ID, p.info.Context.Cluster, p.info.RequestHash)
+		err = fmt.Errorf("approval names cluster %q and request %q, pending request %s has cluster %q and request %q", appr.Cluster, appr.RequestHash, appr.ID, p.info.Context.Cluster, p.info.RequestHash)
 		s.log.Warn("approval refused", "remote", r.RemoteAddr, "id", appr.ID, "err", err)
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
@@ -713,11 +728,15 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 		s.log.Info("approval recorded", "id", appr.ID, "decision", appr.Decision, "signers", have, "threshold", need, "remote", r.RemoteAddr)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(info)
+		if err := json.NewEncoder(w).Encode(info); err != nil {
+			s.log.Warn("write approval response", "id", appr.ID, "remote", r.RemoteAddr, "err", err)
+		}
 		return
 	}
 	s.log.Info("recovery decided", "id", appr.ID, "decision", appr.Decision, "signers", have, "threshold", need, "remote", r.RemoteAddr)
-	writeJSON(w, info)
+	if err := writeJSON(w, info); err != nil {
+		s.log.Warn("write approval response", "id", appr.ID, "remote", r.RemoteAddr, "err", err)
+	}
 }
 
 func decodeApproval(body []byte) (*api.Approval, error) {
@@ -835,7 +854,7 @@ func (p *pending) view(trust api.SignerSet, now time.Time) api.PendingUnlock {
 func (s *Server) notify(info api.PendingUnlock) {
 	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, s.opts.Notify[0], s.opts.Notify[1:]...)
+	cmd := exec.CommandContext(ctx, s.opts.Notify[0], s.opts.Notify[1:]...) //nolint:gosec // runs the notify command the operator configured
 	cmd.Env = append(os.Environ(),
 		"KANEBITSU_PENDING_ID="+info.ID,
 		"KANEBITSU_CLUSTER="+envSafe(info.Context.Cluster),
@@ -869,9 +888,9 @@ func tail(b []byte, n int) string {
 	return string(b)
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+func writeJSON(w http.ResponseWriter, v any) error {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(v)
+	return json.NewEncoder(w).Encode(v)
 }
 
 func (s *Server) cachedRecord() (*api.Record, bool) {
@@ -910,17 +929,17 @@ func (s *Server) refresh(ctx context.Context, cur *api.Record) (*api.Record, err
 		if len(c) == 0 {
 			continue
 		}
-		if err := s.checkCluster(c); err != nil {
-			s.log.Warn("verify chain", "records", len(c), "err", err)
+		if cerr := s.checkCluster(c); cerr != nil {
+			s.log.Warn("verify chain", "records", len(c), "err", cerr)
 			continue
 		}
-		rec, err := s.opts.Records.VerifyChain(s.opts.Bootstrap, c, chainGeneration{store: s.opts.Generation, chain: c})
-		if errors.Is(err, errFork) {
-			s.log.Error("forked chain refused", "records", len(c), "err", err)
+		rec, verr := s.opts.Records.VerifyChain(s.opts.Bootstrap, c, chainGeneration{store: s.opts.Generation, chain: c})
+		if errors.Is(verr, errFork) {
+			s.log.Error("forked chain refused", "records", len(c), "err", verr)
 			continue
 		}
-		if err != nil {
-			s.log.Warn("verify chain", "records", len(c), "err", err)
+		if verr != nil {
+			s.log.Warn("verify chain", "records", len(c), "err", verr)
 			continue
 		}
 		if cur == nil || rec.Generation != cur.Generation {

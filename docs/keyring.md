@@ -63,7 +63,7 @@ Whitespace may sit between any two tokens. A group needs `1 <= t <= children`. V
 | `gcpkms:KEY_NAME` | `keyName` | `projects/P/locations/L/keyRings/R/cryptoKeys/K` |
 | `azurekv:KEY_ID` | `keyId` | `https://VAULT.vault.azure.net/keys/NAME/VERSION`, with a version |
 | `tang:URL` | `url`, `thp`, `kem`, `attest` | http or https with a host. `thp`, `kem` and `attest` come out of the query string. `kem` pins the SHA-256 of the webhook's ML-KEM-768 key, and a slot without it stays classical. `attest` is `tpm` or `none` and defaults to `tpm` |
-| `age:RECIPIENT` | `recipient` | starts with `age1` |
+| `age:RECIPIENT` | `recipient` | an `age1pq1...` post-quantum recipient or an `age1NAME1...` plugin recipient. An X25519 recipient, `age1...` without a plugin name, is refused because it is not post-quantum. Record checks still accept X25519 age slots already in a record, and those slots still open |
 | `password:NAME` | `name` | same characters as a node name |
 
 Example:
@@ -71,7 +71,7 @@ Example:
 ```
 1 of [2 of [1 of [tpm:m1, tpm:m2, tpm:m3], tang:https://unlock.example/?thp=AbC&attest=tpm],
       awskms:arn:aws:kms:us-east-1:111122223333:key/abcd,
-      2 of [age:age1aaa, age:age1bbb, age:age1ccc]]
+      2 of [age:age1pq1aaa, age:age1pq1bbb, age:age1pq1ccc]]
 ```
 
 Printing a stored policy gives the same tree back. Tang URLs come back with `thp`, `kem` and `attest` in the query string, in sorted order.

@@ -100,9 +100,11 @@ func (m *fakeMounter) Unmount(target string) error {
 		m.unmounted = append(m.unmounted, target)
 		m.ops.add("unmount " + target)
 		entries, _ := os.ReadDir(target)
+		errs := make([]error, 0, len(entries))
 		for _, e := range entries {
-			os.Remove(filepath.Join(target, e.Name()))
+			errs = append(errs, os.Remove(filepath.Join(target, e.Name())))
 		}
+		return errors.Join(errs...)
 	}
 	return nil
 }
@@ -216,6 +218,20 @@ func heldRDWR(t *testing.T, path string) bool {
 		}
 	}
 	return false
+}
+
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
 }
 
 func fdsUnder(t *testing.T, dir string) int {
@@ -368,9 +384,10 @@ func TestPublishWritesFilesMarksAndState(t *testing.T) {
 	if ops := h.ops.get(); len(ops) < 2 || ops[0] != "mount "+staging || ops[1] != "bind "+target {
 		t.Errorf("ops = %v, want the staging mount then the bind first", ops)
 	}
+	root := openTestRoot(t, staging)
 	for file, want := range map[string]string{"db.json": "db-v1", "api": "api-v1"} {
 		p := filepath.Join(staging, file)
-		b, err := os.ReadFile(p)
+		b, err := root.ReadFile(file)
 		if err != nil || string(b) != want {
 			t.Errorf("%s = %q, %v", file, b, err)
 		}
@@ -408,7 +425,7 @@ func TestPublishWritesFilesMarksAndState(t *testing.T) {
 		pod.Annotations["iam.gke.io/gcp-service-account"] != "web@p.iam.example" {
 		t.Errorf("Mount got pod %+v", pod)
 	}
-	st, err := loadState(statePath(h.state, "csi-v1"))
+	st, err := loadState(volumesDir(h.state), "csi-v1.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +549,7 @@ func TestPublishNeedsRoleOnlyForAWS(t *testing.T) {
 
 	h.src.values["projects/p/secrets/s"] = "gcp-v1"
 	a[AttrSecrets] = `[{"provider":"gcp","id":"projects/p/secrets/s","file":"g"}]`
-	if _, err := h.d.NodePublishVolume(context.Background(), publishReq("csi-v2", h.target("v2"), a, "")); err != nil {
+	if _, err = h.d.NodePublishVolume(context.Background(), publishReq("csi-v2", h.target("v2"), a, "")); err != nil {
 		t.Fatalf("gcp ref without role: %v", err)
 	}
 	if h.src.mounts[0].RoleARN != "" || h.src.mounts[0].Tokens[gcpAudience] != "gcp-tok" {
@@ -698,7 +715,7 @@ func TestPublishReadsTokensFromSecrets(t *testing.T) {
 	b := podAttrs()
 	b[AttrTokens] = `{"sts.amazonaws.com":{"token":"context-tok","expirationTimestamp":"2026-12-21T13:00:00Z"}}`
 	req = publishReq("csi-v1", h.target("v1"), b, "")
-	req.Secrets = map[string]string{AttrTokens: `{"sts.amazonaws.com":{"token":"secret-tok","expirationTimestamp":"2026-12-21T14:00:00Z"}}`}
+	req.Secrets = map[string]string{AttrTokens: `{"sts.amazonaws.com":{"token":"secret-tok","expirationTimestamp":"2026-12-21T14:00:00Z"}}`} //nolint:gosec // test token attribute JSON, not a credential
 	if _, err := h.d.NodePublishVolume(ctx, req); err != nil {
 		t.Fatal(err)
 	}
@@ -866,10 +883,14 @@ func TestRestoreMarksFilesAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.mounter.binds[gone] = bind{source: h.staging("csi-gone")}
-	os.WriteFile(filepath.Join(volumesDir(h.state), "junk.json"), []byte("{"), 0o600)
+	if err := os.WriteFile(filepath.Join(volumesDir(h.state), "junk.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	staging := h.staging("csi-v1")
 	for _, f := range h.d.volumes["csi-v1"].files {
-		f.held.Close()
+		if err := f.held.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if n := fdsUnder(t, staging); n != 0 {
 		t.Fatalf("%d fds still open under %s after the old agent stopped", n, staging)
@@ -919,7 +940,11 @@ func TestRestoreMarksFilesAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
+	defer func() {
+		if cerr := reader.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
 	src.reloadVal = "restored-v2"
 	d.HandleEvent(fanotify.Event{Fd: int(reader.Fd()), Pid: 1})
 	if len(src.reloads) != 1 || src.reloads[0].Token != "" {
@@ -955,7 +980,9 @@ func restoreHarness(t *testing.T) (*harness, string) {
 		t.Fatal(err)
 	}
 	for _, f := range h.d.volumes["csi-v1"].files {
-		f.held.Close()
+		if err := f.held.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return h, h.staging("csi-v1")
 }
@@ -1005,7 +1032,7 @@ func TestRestoreSkipsFIFOAndMarksHeldFile(t *testing.T) {
 	if err := unix.Stat(api, &st); err != nil {
 		t.Fatal(err)
 	}
-	if len(marker.marks) != 1 || !marker.marks[api] || marker.inodes[api] != (reload.Key{Dev: uint64(st.Dev), Ino: st.Ino}) {
+	if len(marker.marks) != 1 || !marker.marks[api] || marker.inodes[api] != (reload.Key{Dev: st.Dev, Ino: st.Ino}) {
 		t.Errorf("marks %v inodes %v, want only %s", marker.marks, marker.inodes, api)
 	}
 	logMu.Lock()
@@ -1056,11 +1083,15 @@ func TestHandleEventRewritesThroughHeldFd(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(h.staging("csi-v1"), "db.json")
-	reader, err := os.Open(path)
+	reader, err := openTestRoot(t, h.staging("csi-v1")).Open("db.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
+	defer func() {
+		if cerr := reader.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
 	var before unix.Stat_t
 	if err := unix.Fstat(int(reader.Fd()), &before); err != nil {
 		t.Fatal(err)
@@ -1080,7 +1111,11 @@ func TestHandleEventRewritesThroughHeldFd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer unix.Close(ev)
+		defer func() {
+			if cerr := unix.Close(ev); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
 		if _, err := unix.Write(ev, []byte("x")); err != unix.EBADF {
 			t.Fatalf("write through the read-only event fd: %v, want EBADF", err)
 		}

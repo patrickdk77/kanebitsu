@@ -114,9 +114,9 @@ func wrap(req api.SlotRequest, secret []byte) ([]byte, error) {
 		return nil, err
 	}
 	if k := req.Params["kem"]; k != "" {
-		ek, err := parseKEMPub(k)
-		if err != nil {
-			return nil, err
+		ek, kerr := parseKEMPub(k)
+		if kerr != nil {
+			return nil, kerr
 		}
 		return wrapHybrid(req.AAD(), secret, pub, ek)
 	}
@@ -167,7 +167,7 @@ func wrapHybrid(aad, secret []byte, pub *rsa.PublicKey, ek *mlkem.EncapsulationK
 	out = append(out, hybridVersion)
 	out = append(out, rsaCT...)
 	out = append(out, kemCT...)
-	return aead.Seal(out, nil, secret, aad), nil
+	return aead.Seal(out, nil, secret, aad), nil //nolint:gosec // a NewGCMWithRandomNonce AEAD draws its own nonce and takes nil
 }
 
 func hybridAEAD(rv, shared []byte) (cipher.AEAD, error) {
@@ -240,12 +240,17 @@ func (t *TPM) unwrapHybrid(rsaCT, kemCT, sealed, aad []byte) ([]byte, error) {
 	return secret, nil
 }
 
-func (t *TPM) unsealLocked() ([]byte, error) {
+func (t *TPM) unsealLocked() (seed []byte, err error) {
 	h, err := t.load(t.kem.keyBlob)
 	if err != nil {
 		return nil, fmt.Errorf("tpm: load ML-KEM sealed object: %w", err)
 	}
-	defer t.flush(h.Handle)
+	defer func() {
+		if ferr := t.flush(h.Handle); ferr != nil {
+			clear(seed)
+			seed, err = nil, errors.Join(err, fmt.Errorf("tpm: flush ML-KEM sealed object: %w", ferr))
+		}
+	}()
 	rsp, err := tpm2.Unseal{
 		ItemHandle: tpm2.AuthHandle{Handle: h.Handle, Name: h.Name, Auth: t.objectAuth()},
 	}.Execute(t.tpm)
@@ -271,12 +276,17 @@ func (t *TPM) decrypt(ct, label []byte) ([]byte, error) {
 	return t.decryptLocked(ct, label)
 }
 
-func (t *TPM) decryptLocked(ct, label []byte) ([]byte, error) {
+func (t *TPM) decryptLocked(ct, label []byte) (pt []byte, err error) {
 	h, err := t.load(t.wrap)
 	if err != nil {
 		return nil, fmt.Errorf("tpm: load decryption key: %w", err)
 	}
-	defer t.flush(h.Handle)
+	defer func() {
+		if ferr := t.flush(h.Handle); ferr != nil {
+			clear(pt)
+			pt, err = nil, errors.Join(err, fmt.Errorf("tpm: flush decryption key: %w", ferr))
+		}
+	}()
 
 	rsp, err := tpm2.RSADecrypt{
 		KeyHandle:  tpm2.AuthHandle{Handle: h.Handle, Name: h.Name, Auth: t.objectAuth()},
@@ -291,7 +301,8 @@ func (t *TPM) decryptLocked(ct, label []byte) ([]byte, error) {
 }
 
 func (t *TPM) objectAuth() tpm2.Session {
-	enc := []tpm2.AuthOption{tpm2.AESEncryption(128, tpm2.EncryptOut), tpm2.Salted(t.srk.Handle, t.srkPub)}
+	enc := make([]tpm2.AuthOption, 0, 3)
+	enc = append(enc, tpm2.AESEncryption(128, tpm2.EncryptOut), tpm2.Salted(t.srk.Handle, t.srkPub))
 	if len(t.pcrs) > 0 {
 		sel := pcrSelection(t.pcrs)
 		return tpm2.Policy(tpm2.TPMAlgSHA256, 16, func(tp transport.TPM, s tpm2.TPMISHPolicy, _ tpm2.TPM2BNonce) error {

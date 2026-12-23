@@ -82,8 +82,14 @@ func newPeerAgent(t *testing.T, pki *testPKI, node string, kube *fake.Clientset,
 	e.cloud = cloud
 	ts := httptest.NewUnstartedServer(e.a.Handler())
 	ts.TLS = e.a.serverTLS
-	_, portStr, _ := net.SplitHostPort(ts.Listener.Addr().String())
-	port, _ := strconv.Atoi(portStr)
+	_, portStr, err := net.SplitHostPort(ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.ParseInt(portStr, 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return &peerAgent{env: e, ts: ts, port: int32(port)}
 }
 
@@ -180,14 +186,14 @@ func TestPeerRejectsForeignCertificates(t *testing.T) {
 
 	get := func(conf *tls.Config) (*http.Response, error) {
 		c := &http.Client{Transport: &http.Transport{TLSClientConfig: conf}, Timeout: 5 * time.Second}
-		return c.Get(ts.URL + PathSnapshot)
+		return doRequest(t, c, http.MethodGet, ts.URL+PathSnapshot, "", nil)
 	}
 	_, good := pki.tls(t, DefaultPeerName)
 	resp, err := get(good)
 	if err != nil {
 		t.Fatalf("peer with CA certificate: %v", err)
 	}
-	resp.Body.Close()
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("peer with CA certificate: %s", resp.Status)
 	}
@@ -195,13 +201,14 @@ func TestPeerRejectsForeignCertificates(t *testing.T) {
 	_, foreign := other.tls(t, DefaultPeerName)
 	foreign.VerifyConnection = nil
 	if resp, err := get(foreign); err == nil {
-		resp.Body.Close()
+		closeBody(t, resp)
 		t.Fatalf("client with foreign certificate got %s", resp.Status)
 	}
 
-	noCert := &tls.Config{InsecureSkipVerify: true}
+	noCert := good.Clone()
+	noCert.Certificates, noCert.GetClientCertificate = nil, nil
 	if resp, err := get(noCert); err == nil {
-		resp.Body.Close()
+		closeBody(t, resp)
 		t.Fatalf("client without certificate got %s", resp.Status)
 	}
 
@@ -214,8 +221,8 @@ func TestPeerRejectsForeignCertificates(t *testing.T) {
 	fakeSrv.StartTLS()
 	defer fakeSrv.Close()
 	c := &http.Client{Transport: &http.Transport{TLSClientConfig: client}, Timeout: 5 * time.Second}
-	if resp, err := c.Get(fakeSrv.URL + PathSnapshot); err == nil {
-		resp.Body.Close()
+	if resp, err := doRequest(t, c, http.MethodGet, fakeSrv.URL+PathSnapshot, "", nil); err == nil {
+		closeBody(t, resp)
 		t.Fatal("client trusted a server outside the CA")
 	}
 }
@@ -224,11 +231,11 @@ func TestHandlerRequiresClientCertificate(t *testing.T) {
 	e := newEnv(t, nil)
 	ts := httptest.NewServer(e.a.Handler())
 	defer ts.Close()
-	resp, err := http.Get(ts.URL + PathSnapshot)
+	resp, err := doRequest(t, http.DefaultClient, http.MethodGet, ts.URL+PathSnapshot, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("plain HTTP got %s", resp.Status)
 	}
@@ -238,16 +245,21 @@ func TestBroadcastDeadPeerDropped(t *testing.T) {
 	pki := newPKI(t, "peer-ca")
 	e := newEnv(t, func(c *Config) { c.PeerTimeout = 300 * time.Millisecond })
 
-	hang, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	hang, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer hang.Close()
+	defer func() {
+		if cerr := hang.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
 	accepted := make(chan net.Conn, 4)
 	go func() {
 		for {
-			c, err := hang.Accept()
-			if err != nil {
+			c, aerr := hang.Accept()
+			if aerr != nil {
 				return
 			}
 			accepted <- c
@@ -257,18 +269,22 @@ func TestBroadcastDeadPeerDropped(t *testing.T) {
 		for {
 			select {
 			case c := <-accepted:
-				c.Close()
+				if cerr := c.Close(); cerr != nil {
+					t.Error(cerr)
+				}
 			default:
 				return
 			}
 		}
 	}()
-	refused, err := net.Listen("tcp", "127.0.0.1:0")
+	refused, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	refusedAddr := refused.Addr().String()
-	refused.Close()
+	if err = refused.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	live, updates := capturePeer(t, pki)
 	e.withPeerClient(pki, hang.Addr().String(), refusedAddr, live)
@@ -313,9 +329,15 @@ func TestSnapshotSkipsDeadPeer(t *testing.T) {
 	ts.StartTLS()
 	defer ts.Close()
 
-	refused, _ := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	refused, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	dead := refused.Addr().String()
-	refused.Close()
+	if err = refused.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	dst := newEnv(t, nil)
 	dst.withPeerClient(pki)
@@ -390,11 +412,11 @@ func TestPeerTimesCappedOnReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := newPeerClient(client).Post(rts.URL+PathUpdate, "application/json", bytes.NewReader(body))
+	resp, err := doRequest(t, newPeerClient(client), http.MethodPost, rts.URL+PathUpdate, "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	closeBody(t, resp)
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("update: %s", resp.Status)
 	}
@@ -412,11 +434,11 @@ func TestUpdateRejectsMalformed(t *testing.T) {
 	defer ts.Close()
 	c := newPeerClient(client)
 	for _, body := range []string{`{`, `{"entries":[{"id":"x"}]}`, `{"decisions":[{"provider":"aws","id":"x"}]}`} {
-		resp, err := c.Post(ts.URL+PathUpdate, "application/json", strings.NewReader(body))
+		resp, err := doRequest(t, c, http.MethodPost, ts.URL+PathUpdate, "application/json", strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
+		closeBody(t, resp)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("body %s: got %s", body, resp.Status)
 		}
@@ -431,35 +453,12 @@ func TestPeerTLSRequiresHybridKeyExchange(t *testing.T) {
 			t.Fatalf("peer TLS config: min version %x, groups %v", c.MinVersion, c.CurvePreferences)
 		}
 	}
-	serve := func(conf *tls.Config) string {
-		ln, err := tls.Listen("tcp", "127.0.0.1:0", conf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { ln.Close() })
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				c.(*tls.Conn).Handshake()
-				c.Close()
-			}
-		}()
-		return ln.Addr().String()
+	dial := func(serverConf, clientConf *tls.Config) (tls.ConnectionState, error) {
+		cs, _, err := handshakeState(t, serverConf, clientConf)
+		return cs, err
 	}
-	dial := func(addr string, conf *tls.Config) (tls.ConnectionState, error) {
-		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr, conf)
-		if err != nil {
-			return tls.ConnectionState{}, err
-		}
-		defer c.Close()
-		return c.ConnectionState(), nil
-	}
-	ours := serve(server)
 
-	cs, err := dial(ours, client)
+	cs, err := dial(server, client)
 	if err != nil {
 		t.Fatalf("hybrid peers: %v", err)
 	}
@@ -467,32 +466,28 @@ func TestPeerTLSRequiresHybridKeyExchange(t *testing.T) {
 		t.Fatalf("negotiated version %x group %v", cs.Version, cs.CurveID)
 	}
 
-	classical := &tls.Config{
-		MinVersion:         tls.VersionTLS13,
-		CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
-		Certificates:       []tls.Certificate{pki.issue(t, DefaultPeerName)},
-		InsecureSkipVerify: true,
-	}
-	if _, err := dial(ours, classical); err == nil {
+	classical := client.Clone()
+	classical.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}
+	if _, err := dial(server, classical); err == nil {
 		t.Fatal("classical-only client completed a handshake with a peer")
 	}
 
 	tls12 := classical.Clone()
 	tls12.MinVersion, tls12.MaxVersion, tls12.CurvePreferences = tls.VersionTLS12, tls.VersionTLS12, nil
-	if _, err := dial(ours, tls12); err == nil {
+	if _, err := dial(server, tls12); err == nil {
 		t.Fatal("TLS 1.2 client completed a handshake with a peer")
 	}
 
 	classicalServer := classical.Clone()
 	classicalServer.ClientAuth = tls.RequireAnyClientCert
-	if _, err := dial(serve(classicalServer), client); err == nil {
+	if _, err := dial(classicalServer, client); err == nil {
 		t.Fatal("peer client completed a handshake with a classical-only server")
 	}
 
 	for _, group := range pqtls.Curves {
 		only := client.Clone()
 		only.CurvePreferences = []tls.CurveID{group}
-		cs, err := dial(ours, only)
+		cs, err := dial(server, only)
 		if err != nil || cs.CurveID != group {
 			t.Fatalf("group %v: negotiated %v, %v", group, cs.CurveID, err)
 		}
@@ -550,27 +545,56 @@ func (p *testPKI) ca(t *testing.T) (*x509.Certificate, crypto.Signer) {
 
 func handshake(t *testing.T, server, client *tls.Config) (serverErr, clientErr error) {
 	t.Helper()
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", server)
+	_, serverErr, clientErr = handshakeState(t, server, client)
+	return serverErr, clientErr
+}
+
+func handshakeState(t *testing.T, server, client *tls.Config) (_ tls.ConnectionState, serverErr, clientErr error) {
+	t.Helper()
+	var lc net.ListenConfig
+	tcpLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	done := make(chan error, 1)
+	ln := tls.NewListener(tcpLn, server)
+	defer func() {
+		if cerr := ln.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
+	type result struct{ handshake, close error }
+	done := make(chan result, 1)
 	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			done <- err
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			done <- result{handshake: aerr}
 			return
 		}
-		defer c.Close()
-		c.SetDeadline(time.Now().Add(5 * time.Second))
-		done <- c.(*tls.Conn).Handshake()
+		herr := c.SetDeadline(time.Now().Add(5 * time.Second))
+		if herr == nil {
+			herr = c.(*tls.Conn).HandshakeContext(t.Context())
+		}
+		done <- result{handshake: herr, close: c.Close()}
 	}()
-	c, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", ln.Addr().String(), client)
-	if err == nil {
-		defer c.Close()
+	d := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: client}
+	nc, err := d.DialContext(t.Context(), "tcp", ln.Addr().String())
+	res := <-done
+	if res.close != nil {
+		t.Error(res.close)
 	}
-	return <-done, err
+	if err != nil {
+		return tls.ConnectionState{}, res.handshake, err
+	}
+	conn := nc.(*tls.Conn)
+	cs := conn.ConnectionState()
+	cerr := conn.Close()
+	if res.handshake != nil {
+		return cs, res.handshake, cerr
+	}
+	if cerr != nil {
+		t.Error(cerr)
+	}
+	return cs, nil, nil
 }
 
 func TestPeerRefusesClassicalCertificates(t *testing.T) {
@@ -626,7 +650,7 @@ func TestPeerRefusesClassicalCertificates(t *testing.T) {
 			"ca.crt":  ecCAPEM,
 		}
 		for name, data := range files {
-			if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			if err = os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -721,10 +745,10 @@ func TestPeerRequiresPeerNameAndBothUsages(t *testing.T) {
 			serr, _ := handshake(t, server, asClient)
 			hc := newPeerClient(asClient)
 			var snapStatus, updStatus int
-			resp, snapErr := hc.Get(ts.URL + PathSnapshot)
+			resp, snapErr := doRequest(t, hc, http.MethodGet, ts.URL+PathSnapshot, "", nil)
 			if snapErr == nil {
 				snapStatus = resp.StatusCode
-				resp.Body.Close()
+				closeBody(t, resp)
 			}
 			planted := Ref{Provider: api.ProviderAWS, Region: "us-east-1", ID: "planted-" + tc.name}
 			body, err := json.Marshal(Update{Entries: []Entry{{
@@ -734,10 +758,10 @@ func TestPeerRequiresPeerNameAndBothUsages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			resp, updErr := hc.Post(ts.URL+PathUpdate, "application/json", bytes.NewReader(body))
+			resp, updErr := doRequest(t, hc, http.MethodPost, ts.URL+PathUpdate, "application/json", bytes.NewReader(body))
 			if updErr == nil {
 				updStatus = resp.StatusCode
-				resp.Body.Close()
+				closeBody(t, resp)
 			}
 			e.a.mu.Lock()
 			_, applied := e.a.entries[planted]

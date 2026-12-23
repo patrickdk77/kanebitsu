@@ -34,7 +34,7 @@ func NewServer(d *Driver, log *slog.Logger) *grpc.Server {
 	return srv
 }
 
-func Listen(endpoint string) (net.Listener, error) {
+func Listen(ctx context.Context, endpoint string) (net.Listener, error) {
 	path, ok := strings.CutPrefix(endpoint, "unix://")
 	if !ok {
 		return nil, fmt.Errorf("endpoint %q: only unix:// endpoints are supported", endpoint)
@@ -48,5 +48,6 @@ func Listen(endpoint string) (net.Listener, error) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("remove stale socket %s: %w", path, err)
 	}
-	return net.Listen("unix", path)
+	var lc net.ListenConfig
+	return lc.Listen(ctx, "unix", path)
 }

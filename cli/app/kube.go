@@ -33,15 +33,23 @@ func (a *App) rewriteCmd() *cobra.Command {
 			results, runErr := rewrite.Run(cmd.Context(), dyn, mapper, rewrite.Options{Resources: splitList(resources)})
 			failed := 0
 			tw := tabwriter.NewWriter(a.deps.Stdout, 2, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "RESOURCE\tLISTED\tUPDATED\tGONE\tFAILED")
+			if _, werr := fmt.Fprintln(tw, "RESOURCE\tLISTED\tUPDATED\tGONE\tFAILED"); werr != nil {
+				return errors.Join(werr, runErr)
+			}
 			for _, r := range results {
-				fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\n", r.GVR.GroupResource(), r.Listed, r.Updated, r.Gone, r.Failed)
+				if _, werr := fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\n", r.GVR.GroupResource(), r.Listed, r.Updated, r.Gone, r.Failed); werr != nil {
+					return errors.Join(werr, runErr)
+				}
 				failed += r.Failed
 			}
-			tw.Flush()
+			if werr := tw.Flush(); werr != nil {
+				return errors.Join(werr, runErr)
+			}
 			for _, r := range results {
 				for _, e := range r.Errors {
-					fmt.Fprintf(a.deps.Stdout, "failed %s %s\n", r.GVR.Resource, e)
+					if _, werr := fmt.Fprintf(a.deps.Stdout, "failed %s %s\n", r.GVR.Resource, e); werr != nil {
+						return errors.Join(werr, runErr)
+					}
 				}
 			}
 			if runErr != nil {
@@ -66,7 +74,7 @@ func (a *App) scanEtcdCmd() *cobra.Command {
 		Use:   "scan-etcd --endpoints ... --cacert --cert --key [--resources secrets] [--provider kanebitsu] [--want ID]",
 		Short: "Count objects in etcd per encryption key and list those not on --want",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) (err error) {
 			ctx := cmd.Context()
 			ec.Endpoints = splitList(ec.Endpoints)
 			if len(ec.Endpoints) == 0 {
@@ -78,7 +86,9 @@ func (a *App) scanEtcdCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer closer.Close()
+			defer func() {
+				err = errors.Join(err, closer.Close())
+			}()
 			wantList := splitList(want)
 			rep, err := etcdscan.Scan(ctx, r, etcdscan.Options{Resources: splitList(resources), Provider: provider, Want: wantList})
 			if err != nil {
@@ -86,26 +96,40 @@ func (a *App) scanEtcdCmd() *cobra.Command {
 			}
 			out := a.deps.Stdout
 			for _, rr := range rep.Resources {
-				fmt.Fprintf(out, "%s: %d objects under %s\n", rr.Resource, rr.Total, rr.Prefix)
+				if _, werr := fmt.Fprintf(out, "%s: %d objects under %s\n", rr.Resource, rr.Total, rr.Prefix); werr != nil {
+					return werr
+				}
 				tw := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
 				for _, id := range rr.SortedIDs() {
-					fmt.Fprintf(tw, "  %s\t%d\n", id, rr.Counts[id])
+					if _, werr := fmt.Fprintf(tw, "  %s\t%d\n", id, rr.Counts[id]); werr != nil {
+						return werr
+					}
 				}
-				tw.Flush()
+				if werr := tw.Flush(); werr != nil {
+					return werr
+				}
 			}
 			if len(wantList) == 0 {
 				return nil
 			}
 			if len(rep.NotWanted) == 0 {
-				fmt.Fprintln(out, "every object is on --want")
+				if _, werr := fmt.Fprintln(out, "every object is on --want"); werr != nil {
+					return werr
+				}
 				return nil
 			}
-			fmt.Fprintln(out, "not on --want:")
+			if _, werr := fmt.Fprintln(out, "not on --want:"); werr != nil {
+				return werr
+			}
 			tw := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
 			for _, o := range rep.NotWanted {
-				fmt.Fprintf(tw, "  %s\t%s\t%s\n", o.Key, o.KeyID, o.Err)
+				if _, werr := fmt.Fprintf(tw, "  %s\t%s\t%s\n", o.Key, o.KeyID, o.Err); werr != nil {
+					return werr
+				}
 			}
-			tw.Flush()
+			if werr := tw.Flush(); werr != nil {
+				return werr
+			}
 			if len(rep.NotWanted) == 1 {
 				return &exitError{code: 1, err: errors.New("1 object is not on --want")}
 			}

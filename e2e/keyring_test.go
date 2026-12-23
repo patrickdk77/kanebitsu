@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -126,8 +126,8 @@ func TestKeyringLifecycle(t *testing.T) {
 	}
 	signers := h.writeFile("signers.json", mustJSON(t, api.SignerSet{Threshold: 1, Keys: []api.SignerKey{signer}}), 0o600)
 
-	// Record 1: a key that a password or an X25519 age identity opens.
-	out := h.mustCLI("pw-one\npw-one\n", "init", "--policy", "1 of [password:ops, age:"+h.ageX25519.recipient+"]", "--signers", signers)
+	// Record 1: a key that a password or a post-quantum age identity opens.
+	out := h.mustCLI("pw-one\npw-one\n", "init", "--policy", "1 of [password:ops, age:"+h.ageFirst.recipient+"]", "--signers", signers)
 	if !strings.Contains(out, "pushed generation 1") {
 		t.Fatalf("init output %q", out)
 	}
@@ -142,8 +142,8 @@ func TestKeyringLifecycle(t *testing.T) {
 
 	// A wrong passphrase leaves the key locked and the CLI exits non-zero.
 	pw1 := h.pendingSlot(k1, api.SlotTypePassword)
-	if out, err := h.cli("wrong\n", "unlock", "--key", k1, "--slot", pw1); err == nil || !strings.Contains(out, "not loaded") {
-		t.Fatalf("unlock with a wrong passphrase: %v %q", err, out)
+	if cliOut, err := h.cli("wrong\n", "unlock", "--key", k1, "--slot", pw1); err == nil || !strings.Contains(cliOut, "not loaded") {
+		t.Fatalf("unlock with a wrong passphrase: %v %q", err, cliOut)
 	}
 	if h.key(k1).Loaded {
 		t.Fatal("a wrong passphrase loaded the key")
@@ -168,8 +168,8 @@ func TestKeyringLifecycle(t *testing.T) {
 	}
 	h.checkStored(k1)
 	h.checkSecretsReadable()
-	if out, err := h.scanEtcd(k1); err != nil || !strings.Contains(out, "every object is on --want") {
-		t.Errorf("scan-etcd --want %s: %v\n%s", k1, err, out)
+	if cliOut, err := h.scanEtcd(k1); err != nil || !strings.Contains(cliOut, "every object is on --want") {
+		t.Errorf("scan-etcd --want %s: %v\n%s", k1, err, cliOut)
 	}
 
 	// Restart 1: the plugin comes back locked, the apiserver notices, and a
@@ -201,8 +201,8 @@ func TestKeyringLifecycle(t *testing.T) {
 	if k2 == "" || k2 == k1 {
 		t.Fatalf("no staged key: %+v", h.status())
 	}
-	if out, err := h.cli("", "key", "activate", k2); err == nil {
-		t.Fatalf("activate of a key that is not loaded went through: %q", out)
+	if cliOut, err := h.cli("", "key", "activate", k2); err == nil {
+		t.Fatalf("activate of a key that is not loaded went through: %q", cliOut)
 	}
 	age2 := h.pendingSlot(k2, api.SlotTypeAge)
 	h.mustCLI("", "unlock", "--key", k2, "--slot", age2, "--identity", h.agePQ.identity)
@@ -229,14 +229,14 @@ func TestKeyringLifecycle(t *testing.T) {
 	}
 	h.checkStored(k2)
 	h.checkSecretsReadable()
-	if out, err := h.scanEtcd(k2); err != nil || !strings.Contains(out, "every object is on --want") {
-		t.Errorf("scan-etcd --want %s after the rewrite: %v\n%s", k2, err, out)
+	if cliOut, err := h.scanEtcd(k2); err != nil || !strings.Contains(cliOut, "every object is on --want") {
+		t.Errorf("scan-etcd --want %s after the rewrite: %v\n%s", k2, err, cliOut)
 	}
 
 	// The plugin retires the old key when another one is activated, so an
 	// explicit retire has nothing left to do and is refused.
-	if out, err := h.cli("", "key", "retire", k1); err == nil || !strings.Contains(out, "retiring") {
-		t.Fatalf("retire of a retiring key: %v %q", err, out)
+	if cliOut, err := h.cli("", "key", "retire", k1); err == nil || !strings.Contains(cliOut, "retiring") {
+		t.Fatalf("retire of a retiring key: %v %q", err, cliOut)
 	}
 	out = h.mustCLI("", "key", "archive", k1)
 	if !strings.Contains(out, "pushed generation 4") {
@@ -249,7 +249,7 @@ func TestKeyringLifecycle(t *testing.T) {
 	// Restart 2, plugin and apiserver, so no DEK stays cached in the
 	// apiserver. Key 2 opens with the age identity and key 1 opens from its
 	// archive.
-	h.api.stop(t)
+	h.api.checkStop(t)
 	h.restartKMS()
 	if ks := h.key(k2); ks.Loaded {
 		t.Fatalf("key 2 loaded after a restart without operator input: %+v", ks)
@@ -290,14 +290,14 @@ func TestKeyringLifecycle(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	h.api.stop(t)
+	h.api.checkStop(t)
 	if err := h.kms.stop(t); err != nil {
 		t.Errorf("kanebitsu-kms exit: %v; log tail:\n%s", err, h.kms.tail(20))
 	}
-	h.etcd.stop(t)
+	h.etcd.checkStop(t)
 	for i := 1; i <= h.runs["kanebitsu-kms"]; i++ {
 		p := h.path(fmt.Sprintf("logs/kanebitsu-kms-%d.log", i))
-		b, err := os.ReadFile(p)
+		b, err := readIn(filepath.Dir(p), filepath.Base(p))
 		if err != nil {
 			t.Fatal(err)
 		}

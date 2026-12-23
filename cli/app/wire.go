@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -183,7 +184,7 @@ func plainTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 		cfg.Certificates = []tls.Certificate{cert}
 	}
 	if caFile != "" {
-		pem, err := os.ReadFile(caFile)
+		pem, err := os.ReadFile(filepath.Clean(caFile))
 		if err != nil {
 			return nil, fmt.Errorf("tls: %w", err)
 		}
@@ -201,17 +202,27 @@ type ttyPrompter struct {
 	stdin *bufio.Reader
 }
 
-func (p *ttyPrompter) Password(prompt string) ([]byte, error) {
-	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
-		defer tty.Close()
-		fmt.Fprint(tty, prompt)
-		pw, err := term.ReadPassword(int(tty.Fd()))
-		fmt.Fprintln(tty)
+func (p *ttyPrompter) Password(prompt string) (pw []byte, err error) {
+	if tty, terr := os.OpenFile("/dev/tty", os.O_RDWR, 0); terr == nil {
+		defer func() {
+			err = errors.Join(err, tty.Close())
+			if err != nil {
+				clear(pw)
+				pw = nil
+			}
+		}()
+		if _, err = fmt.Fprint(tty, prompt); err != nil {
+			return nil, err
+		}
+		pw, err = term.ReadPassword(int(tty.Fd()))
+		if _, nerr := fmt.Fprintln(tty); nerr != nil {
+			err = errors.Join(err, nerr)
+		}
 		return pw, err
 	}
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		fmt.Fprint(os.Stderr, prompt)
-		pw, err := term.ReadPassword(int(os.Stdin.Fd()))
+		pw, err = term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Fprintln(os.Stderr)
 		return pw, err
 	}

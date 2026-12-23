@@ -20,6 +20,9 @@ const (
 	AnnotationAzureTenantID     = "azure.workload.identity/tenant-id"
 
 	credentialMargin = time.Minute
+
+	segmentSecrets = "secrets"
+	versionLatest  = "latest"
 )
 
 var (
@@ -152,8 +155,8 @@ type gcpProvider struct {
 func gcpParse(id string) (secret, version string, err error) {
 	parts := strings.Split(id, "/")
 	switch {
-	case len(parts) == 4 && parts[0] == "projects" && parts[2] == "secrets":
-	case len(parts) == 6 && parts[0] == "projects" && parts[2] == "secrets" && parts[4] == "versions":
+	case len(parts) == 4 && parts[0] == "projects" && parts[2] == segmentSecrets:
+	case len(parts) == 6 && parts[0] == "projects" && parts[2] == segmentSecrets && parts[4] == "versions":
 		version = parts[5]
 	default:
 		return "", "", fmt.Errorf("%w: gcp wants projects/P/secrets/S[/versions/V], got %q", ErrBadSecretID, id)
@@ -171,7 +174,7 @@ func (p *gcpProvider) Resolve(ref api.SecretRef) (Ref, error) {
 	if err != nil {
 		return Ref{}, err
 	}
-	if version == "" || version == "latest" {
+	if version == "" || version == versionLatest {
 		return Ref{Provider: api.ProviderGCP, ID: secret}, nil
 	}
 	return Ref{Provider: api.ProviderGCP, ID: secret + "/versions/" + version}, nil
@@ -216,7 +219,7 @@ func (p *gcpProvider) Fetch(ctx context.Context, cred Credential, ref Ref) (Secr
 		return SecretValue{}, err
 	}
 	if version == "" {
-		version = "latest"
+		version = versionLatest
 	}
 	return p.api.AccessSecretVersion(ctx, cred, secret+"/versions/"+version)
 }
@@ -235,7 +238,7 @@ func (p *gcpProvider) Latest(ctx context.Context, cred Credential, ref Ref) (Lat
 
 func (p *gcpProvider) Pinned(ref Ref) bool {
 	_, version, err := gcpParse(ref.ID)
-	return err == nil && version != "" && version != "latest"
+	return err == nil && version != "" && version != versionLatest
 }
 
 type azureProvider struct {
@@ -251,7 +254,7 @@ func azureParse(id string) (vault, name, version string, err error) {
 		return "", "", "", fmt.Errorf("%w: azure wants https://VAULT/secrets/NAME[/VERSION], got %q", ErrBadSecretID, id)
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if (len(parts) != 2 && len(parts) != 3) || parts[0] != "secrets" || parts[1] == "" || (len(parts) == 3 && parts[2] == "") {
+	if (len(parts) != 2 && len(parts) != 3) || parts[0] != segmentSecrets || parts[1] == "" || (len(parts) == 3 && parts[2] == "") {
 		return "", "", "", fmt.Errorf("%w: azure wants https://VAULT/secrets/NAME[/VERSION], got %q", ErrBadSecretID, id)
 	}
 	if len(parts) == 3 {
@@ -390,9 +393,9 @@ func (a *Agent) credentials(ctx context.Context, p Provider, pod api.PodIdentity
 		if ok && a.clock.Now().Before(c.Expires.Add(-credentialMargin)) {
 			return c, nil
 		}
-		c, err := p.Exchange(ctx, pod, ref)
-		if err != nil {
-			return nil, err
+		c, xerr := p.Exchange(ctx, pod, ref)
+		if xerr != nil {
+			return nil, xerr
 		}
 		a.credMu.Lock()
 		now := a.clock.Now()

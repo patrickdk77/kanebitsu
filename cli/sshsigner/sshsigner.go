@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/hiddeco/sshsig"
@@ -34,7 +35,7 @@ func New(id string, s ssh.Signer) *Signer {
 }
 
 func FromKeyFile(id, path string, passphrase func() ([]byte, error)) (*Signer, error) {
-	pemBytes, err := os.ReadFile(path)
+	pemBytes, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, err
 	}
@@ -57,19 +58,19 @@ func FromKeyFile(id, path string, passphrase func() ([]byte, error)) (*Signer, e
 	return New(id, s), nil
 }
 
-func FromAgent(id, key string) (*Signer, error) {
+func FromAgent(ctx context.Context, id, key string) (*Signer, error) {
 	sock := os.Getenv("SSH_AUTH_SOCK")
 	if sock == "" {
 		return nil, errors.New("SSH_AUTH_SOCK is not set")
 	}
-	conn, err := net.Dial("unix", sock)
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", sock)
 	if err != nil {
 		return nil, fmt.Errorf("ssh-agent: %w", err)
 	}
 	s, err := FromAgentClient(id, agent.NewClient(conn), key)
 	if err != nil {
-		conn.Close()
-		return nil, err
+		return nil, errors.Join(err, conn.Close())
 	}
 	s.closer = conn
 	return s, nil

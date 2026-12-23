@@ -320,7 +320,9 @@ func TestSDKAzure(t *testing.T) {
 func unsetEnv(t *testing.T, key string) {
 	t.Helper()
 	t.Setenv(key, "")
-	os.Unsetenv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // isolateAWSEnv clears the SDK's settings and points the shared config files
@@ -418,11 +420,18 @@ func newTLSServer(t *testing.T, ca *testCA, answer func(recorded) *http.Response
 	s := &tlsServer{ca: ca}
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		resp := answer(s.add(r))
+		defer func() {
+			if cerr := resp.Body.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
 		for k, v := range resp.Header {
 			w.Header()[k] = v
 		}
 		w.WriteHeader(resp.StatusCode)
-		io.Copy(w, resp.Body)
+		if _, werr := io.Copy(w, resp.Body); werr != nil {
+			t.Error(werr)
+		}
 	}))
 	ip, err := ca.leaf("")
 	if err != nil {
@@ -523,8 +532,8 @@ func awsRoundTrip(t *testing.T, s *sdkAWS, region string) {
 func TestSDKAWSEndpointSettings(t *testing.T) {
 	ca := newTestCA(t)
 	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
-	global := newTLSServer(t, ca, awsAnswer(expires))
-	service := newTLSServer(t, ca, awsAnswer(expires))
+	global := newTLSServer(t, ca, awsAnswer(expires))  //nolint:bodyclose // newTLSServer closes every answer body
+	service := newTLSServer(t, ca, awsAnswer(expires)) //nolint:bodyclose // newTLSServer closes every answer body
 	bundle := filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(bundle, ca.pem, 0o600); err != nil {
 		t.Fatal(err)
@@ -598,7 +607,7 @@ func TestSDKAWSEndpointSettings(t *testing.T) {
 
 func TestSDKAWSFIPSAndDualStack(t *testing.T) {
 	ca := newTestCA(t)
-	srv := newTLSServer(t, ca, awsAnswer(time.Now().Add(time.Hour).UTC().Truncate(time.Second)))
+	srv := newTLSServer(t, ca, awsAnswer(time.Now().Add(time.Hour).UTC().Truncate(time.Second))) //nolint:bodyclose // newTLSServer closes every answer body
 	ctx := context.Background()
 	const region = "us-west-2"
 	stsHosts, smHosts := map[string]string{}, map[string]string{}
@@ -630,7 +639,7 @@ func TestSDKAWSFIPSAndDualStack(t *testing.T) {
 			awsRoundTrip(t, s, region)
 			reqs := srv.requests()
 			if len(reqs) != 3 || reqs[0].host != stsEP.URI.Host || reqs[1].host != smEP.URI.Host || reqs[2].host != smEP.URI.Host {
-				var hosts []string
+				hosts := make([]string, 0, len(reqs))
 				for _, r := range reqs {
 					hosts = append(hosts, r.host)
 				}
@@ -672,7 +681,7 @@ func gcpAnswer(expire time.Time) func(recorded) *http.Response {
 }
 
 func TestSDKGCPUniverseDomain(t *testing.T) {
-	srv := newTLSServer(t, newTestCA(t), gcpAnswer(time.Now().Add(time.Hour).UTC().Truncate(time.Second)))
+	srv := newTLSServer(t, newTestCA(t), gcpAnswer(time.Now().Add(time.Hour).UTC().Truncate(time.Second))) //nolint:bodyclose // newTLSServer closes every answer body
 	ctx := context.Background()
 	run := func(t *testing.T, serviceAccount string) []recorded {
 		t.Helper()
@@ -705,7 +714,7 @@ func TestSDKGCPUniverseDomain(t *testing.T) {
 		return reqs
 	}
 	hosts := func(reqs []recorded) []string {
-		var out []string
+		out := make([]string, 0, len(reqs))
 		for _, r := range reqs {
 			out = append(out, r.host)
 		}

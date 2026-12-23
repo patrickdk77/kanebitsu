@@ -447,8 +447,31 @@ func newEnv(t *testing.T, mutate func(*Config)) *env {
 	if err != nil {
 		t.Fatalf("newAgent: %v", err)
 	}
-	t.Cleanup(func() { a.Close() })
+	t.Cleanup(func() {
+		if cerr := a.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
 	return &env{t: t, clock: clock, cloud: cloud, a: a}
+}
+
+func doRequest(t *testing.T, c *http.Client, method, url, contentType string, body io.Reader) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, url, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return c.Do(req)
+}
+
+func closeBody(t *testing.T, resp *http.Response) {
+	t.Helper()
+	if err := resp.Body.Close(); err != nil {
+		t.Error(err)
+	}
 }
 
 func (e *env) entry(k Ref) Entry {
@@ -471,7 +494,7 @@ func (e *env) calls() (exchange, api int) {
 func (e *env) withPeerClient(pki *testPKI, addrs ...string) {
 	_, client := pki.tls(e.t, DefaultPeerName)
 	e.a.client = newPeerClient(client)
-	var ps []peer
+	ps := make([]peer, 0, len(addrs))
 	for i, addr := range addrs {
 		ps = append(ps, peer{addr: addr, node: fmt.Sprintf("peer%d", i), ready: true})
 	}

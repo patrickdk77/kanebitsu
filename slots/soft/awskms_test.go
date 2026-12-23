@@ -328,8 +328,8 @@ func TestAWSKMSSDKRequests(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var body map[string]any
-		if err := json.Unmarshal(raw, &body); err != nil {
-			http.Error(w, err.Error(), 400)
+		if decodeErr := json.Unmarshal(raw, &body); decodeErr != nil {
+			http.Error(w, decodeErr.Error(), 400)
 			return
 		}
 		target := r.Header.Get("X-Amz-Target")
@@ -347,9 +347,9 @@ func TestAWSKMSSDKRequests(t *testing.T) {
 			resp = map[string]any{"Signature": b64([]byte("sig")), "KeyId": testKeyARN, "SigningAlgorithm": "ECDSA_SHA_256"}
 			if body["KeyId"] == pqARN {
 				m, _ := base64.StdEncoding.DecodeString(fmt.Sprint(body["Message"]))
-				sig, err := pqKey.Sign(rand.Reader, m, nil)
-				if err != nil {
-					http.Error(w, err.Error(), 400)
+				sig, signErr := pqKey.Sign(rand.Reader, m, nil)
+				if signErr != nil {
+					http.Error(w, signErr.Error(), 400)
 					return
 				}
 				resp = map[string]any{"Signature": b64(sig), "KeyId": pqARN, "SigningAlgorithm": "ML_DSA_SHAKE_256"}
@@ -364,7 +364,9 @@ func TestAWSKMSSDKRequests(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-		json.NewEncoder(w).Encode(resp)
+		if encodeErr := json.NewEncoder(w).Encode(resp); encodeErr != nil {
+			t.Error(encodeErr)
+		}
 	}))
 	defer srv.Close()
 
@@ -376,18 +378,18 @@ func TestAWSKMSSDKRequests(t *testing.T) {
 	ctx := context.Background()
 	encCtx := map[string]string{"kanebitsu:cluster": "c1", "kanebitsu:key": "k", "kanebitsu:slot": "s"}
 
-	if got, err := c.Encrypt(ctx, testKeyARN, []byte("plain"), encCtx); err != nil || string(got) != "blob" {
-		t.Fatalf("encrypt: %q %v", got, err)
+	if got, encErr := c.Encrypt(ctx, testKeyARN, []byte("plain"), encCtx); encErr != nil || string(got) != "blob" {
+		t.Fatalf("encrypt: %q %v", got, encErr)
 	}
-	if got, err := c.Decrypt(ctx, testKeyARN, []byte("blob"), encCtx); err != nil || string(got) != "plain" {
-		t.Fatalf("decrypt: %q %v", got, err)
+	if got, decErr := c.Decrypt(ctx, testKeyARN, []byte("blob"), encCtx); decErr != nil || string(got) != "plain" {
+		t.Fatalf("decrypt: %q %v", got, decErr)
 	}
 	digest := sha256.Sum256([]byte("m"))
-	if got, err := c.Sign(ctx, testKeyARN, "ECDSA_SHA_256", digest[:]); err != nil || string(got) != "sig" {
-		t.Fatalf("sign: %q %v", got, err)
+	if got, signErr := c.Sign(ctx, testKeyARN, "ECDSA_SHA_256", digest[:]); signErr != nil || string(got) != "sig" {
+		t.Fatalf("sign: %q %v", got, signErr)
 	}
-	if got, err := c.PublicKey(ctx, testKeyARN); err != nil || string(got) != "spki" {
-		t.Fatalf("public key: %q %v", got, err)
+	if got, pubErr := c.PublicKey(ctx, testKeyARN); pubErr != nil || string(got) != "spki" {
+		t.Fatalf("public key: %q %v", got, pubErr)
 	}
 	msg := []byte(`{"format":1,"cluster":"c1","generation":3}`)
 	pqSig, err := NewAWSKMSSigner("pq", c, pqARN, "ML_DSA_SHAKE_256").Sign(ctx, api.NamespaceRecord, msg)

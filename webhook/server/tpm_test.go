@@ -20,14 +20,22 @@ import (
 func TestTPMQuoteWithExpectedPCRs(t *testing.T) {
 	sim, err := simulator.Get()
 	if err != nil {
-		t.Fatalf("start simulator: %v", err)
+		t.Skipf("TPM simulator unavailable: %v", err)
 	}
-	t.Cleanup(func() { sim.Close() })
+	t.Cleanup(func() {
+		if cerr := sim.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
 	tp, err := tpm.OpenTransport(tpm.Config{StateDir: t.TempDir(), Node: "m1", PCRs: []int{0, 7}}, transport.FromReadWriter(sim))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { tp.Close() })
+	t.Cleanup(func() {
+		if cerr := tp.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
 	info, err := tp.NodeInfo()
 	if err != nil {
 		t.Fatal(err)

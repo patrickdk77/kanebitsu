@@ -178,7 +178,7 @@ func newRealPluginWith(t *testing.T, reg api.SlotRegistry, order []string, opts 
 	dir := t.TempDir()
 	cfg := &kmsplugin.Config{Cluster: "c1", Node: "m1", StateDir: dir, BootstrapSigners: ss, UnlockOrder: order}
 	cfg.SetDefaults()
-	if err := cfg.Validate(); err != nil {
+	if err = cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	o := kmsplugin.Options{
@@ -206,7 +206,7 @@ func (rp *realPlugin) propose(req api.ProposeRequest) (int, string, *api.Propose
 	rp.t.Helper()
 	b, _ := json.Marshal(req)
 	rec := httptest.NewRecorder()
-	rp.p.AdminHandler(true).ServeHTTP(rec, httptest.NewRequest("POST", api.AdminPathPropose, bytes.NewReader(b)))
+	rp.p.AdminHandler(true).ServeHTTP(rec, httptest.NewRequestWithContext(rp.t.Context(), "POST", api.AdminPathPropose, bytes.NewReader(b)))
 	if rec.Code != http.StatusOK {
 		return rec.Code, strings.TrimSpace(rec.Body.String()), nil
 	}

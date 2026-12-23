@@ -3,6 +3,7 @@ package tpm
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/google/go-tpm/tpm2/transport"
 )
@@ -23,7 +24,7 @@ func openDevice(path string) (transport.TPMCloser, error) {
 	if fi.Mode()&os.ModeCharDevice == 0 {
 		return nil, fmt.Errorf("%s is not a character device", path)
 	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	f, err := os.OpenFile(filepath.Clean(path), os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -31,10 +32,7 @@ import (
 
 func readCert(t *testing.T, path string) *x509.Certificate {
 	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := readTestFile(t, path)
 	b, _ := pem.Decode(data)
 	if b == nil {
 		t.Fatalf("%s: no PEM", path)
@@ -80,9 +78,9 @@ func TestPKICommands(t *testing.T) {
 		t.Fatalf("CA expires in %v", d)
 	}
 
-	before, _ := os.ReadFile(filepath.Join(caDir, "ca.key"))
+	before := readTestFile(t, filepath.Join(caDir, "ca.key"))
 	r = runCLI(t, Deps{}, "pki", "ca", "--cn", "again", "--out", caDir)
-	after, _ := os.ReadFile(filepath.Join(caDir, "ca.key"))
+	after := readTestFile(t, filepath.Join(caDir, "ca.key"))
 	if r.code == 0 || !strings.Contains(r.err, "already exists") || string(before) != string(after) {
 		t.Fatalf("CA overwrite: %d %s", r.code, r.err)
 	}
@@ -108,21 +106,25 @@ func TestPKICommands(t *testing.T) {
 	if err := leaf.CheckSignatureFrom(ca); err != nil {
 		t.Fatalf("leaf not signed by the CA: %v", err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(peer, "ca.crt")); string(b) != string(must(os.ReadFile(filepath.Join(caDir, "ca.crt")))) {
+	if string(readTestFile(t, filepath.Join(peer, "ca.crt"))) != string(readTestFile(t, filepath.Join(caDir, "ca.crt"))) {
 		t.Fatal("ca.crt copy differs")
 	}
 
-	before, _ = os.ReadFile(filepath.Join(peer, "tls.key"))
+	before = readTestFile(t, filepath.Join(peer, "tls.key"))
 	r = runCLI(t, Deps{}, "pki", "issue", "--ca", caDir, "--cn", "m1", "--server", "--out", peer)
-	after, _ = os.ReadFile(filepath.Join(peer, "tls.key"))
+	after = readTestFile(t, filepath.Join(peer, "tls.key"))
 	if r.code == 0 || !strings.Contains(r.err, "already exists") || string(before) != string(after) {
 		t.Fatalf("leaf overwrite: %d %s", r.code, r.err)
 	}
 	half := filepath.Join(dir, "half")
-	os.MkdirAll(half, 0o700)
-	os.WriteFile(filepath.Join(half, "ca.crt"), []byte("mine"), 0o644)
+	if ferr := os.MkdirAll(half, 0o700); ferr != nil {
+		t.Fatal(ferr)
+	}
+	if ferr := os.WriteFile(filepath.Join(half, "ca.crt"), []byte("mine"), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	r = runCLI(t, Deps{}, "pki", "issue", "--ca", caDir, "--cn", "x", "--client", "--out", half)
-	if _, err := os.Stat(filepath.Join(half, "tls.key")); r.code == 0 || err == nil || string(must(os.ReadFile(filepath.Join(half, "ca.crt")))) != "mine" {
+	if _, err := os.Stat(filepath.Join(half, "tls.key")); r.code == 0 || err == nil || string(readTestFile(t, filepath.Join(half, "ca.crt"))) != "mine" {
 		t.Fatalf("partial overwrite: %d %s", r.code, r.err)
 	}
 
@@ -149,9 +151,27 @@ func TestPKICommands(t *testing.T) {
 			t.Errorf("%s created by a failed command", d)
 		}
 	}
-	if err := writeNew(filepath.Join(half, "ca.crt"), []byte("new"), 0o600); err == nil || string(must(os.ReadFile(filepath.Join(half, "ca.crt")))) != "mine" {
+	halfRoot, err := os.OpenRoot(half)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cerr := halfRoot.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
+	if err := writeNew(halfRoot, "ca.crt", []byte("new"), 0o600); err == nil || string(must(halfRoot.ReadFile("ca.crt"))) != "mine" {
 		t.Fatalf("writeNew replaced an existing file: %v", err)
 	}
+}
+
+func readTestFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := readFileIn(filepath.Dir(path), filepath.Base(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func must(b []byte, err error) []byte {
@@ -171,8 +191,9 @@ func issue(t *testing.T, caDir, out string, args ...string) pqtls.Files {
 }
 
 type serverSide struct {
-	cn  string
-	err error
+	cn       string
+	err      error
+	closeErr error
 }
 
 func handshake(t *testing.T, server, client pqtls.Files, clientAuth tls.ClientAuthType) (tls.ConnectionState, string, error) {
@@ -181,47 +202,85 @@ func handshake(t *testing.T, server, client pqtls.Files, clientAuth tls.ClientAu
 	if err != nil {
 		t.Fatal(err)
 	}
+	sc.SessionTicketsDisabled = true
 	cc, err := pqtls.ClientConfig(client, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", sc)
+	var lc net.ListenConfig
+	tcpLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	ln := tls.NewListener(tcpLn, sc)
+	defer func() {
+		if cerr := ln.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
 	done := make(chan serverSide, 1)
 	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			done <- serverSide{err: err}
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			done <- serverSide{err: aerr}
 			return
 		}
-		defer c.Close()
-		c.SetDeadline(time.Now().Add(5 * time.Second))
 		tc := c.(*tls.Conn)
-		if err := tc.Handshake(); err != nil {
-			done <- serverSide{err: err}
-			return
+		side := serverSide{err: c.SetDeadline(time.Now().Add(5 * time.Second))}
+		if side.err == nil {
+			side.err = tc.HandshakeContext(t.Context())
 		}
-		cn := ""
-		if pc := tc.ConnectionState().PeerCertificates; len(pc) > 0 {
-			cn = pc[0].Subject.CommonName
+		if side.err == nil {
+			if pc := tc.ConnectionState().PeerCertificates; len(pc) > 0 {
+				side.cn = pc[0].Subject.CommonName
+			}
 		}
-		done <- serverSide{cn: cn}
+		side.closeErr = c.Close()
+		done <- side
 	}()
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", ln.Addr().String(), cc)
+	d := tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second}, Config: cc}
+	nc, err := d.DialContext(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
-		<-done
+		if srv := <-done; srv.closeErr != nil {
+			t.Error(srv.closeErr)
+		}
 		return tls.ConnectionState{}, "", err
 	}
-	defer conn.Close()
+	conn := nc.(*tls.Conn)
 	cs := conn.ConnectionState()
 	srv := <-done
+	if srv.closeErr != nil {
+		t.Error(srv.closeErr)
+	}
+	cerr := conn.Close()
 	if srv.err != nil {
-		return cs, "", fmt.Errorf("server: %w", srv.err)
+		return cs, "", errors.Join(fmt.Errorf("server: %w", srv.err), cerr)
+	}
+	if cerr != nil {
+		t.Error(cerr)
 	}
 	return cs, srv.cn, nil
+}
+
+func TestPKIIssueFollowsCAKeySymlink(t *testing.T) {
+	dir := isolate(t)
+	caDir := filepath.Join(dir, "ca")
+	if r := runCLI(t, Deps{}, "pki", "ca", "--cn", "prod ca", "--out", caDir); r.code != 0 {
+		t.Fatalf("pki ca: %d %s", r.code, r.err)
+	}
+	stick := t.TempDir()
+	for _, name := range []string{"ca.key", "ca.crt"} {
+		moved := filepath.Join(stick, name)
+		if err := os.Rename(filepath.Join(caDir, name), moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(moved, filepath.Join(caDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := runCLI(t, Deps{}, "pki", "issue", "--ca", caDir, "--cn", "m1", "--server", "--out", filepath.Join(dir, "m1")); r.code != 0 {
+		t.Fatalf("pki issue with ca.key and ca.crt symlinked out of --ca: %d %s", r.code, r.err)
+	}
 }
 
 func TestPKIOutputHandshakes(t *testing.T) {
@@ -273,7 +332,7 @@ func TestPKIOutputHandshakes(t *testing.T) {
 	var seenCN string
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenCN = r.TLS.PeerCertificates[0].Subject.CommonName
-		writeJSON(w, api.Status{Node: "m1", Cluster: "prod", Generation: 3})
+		writeJSON(t, w, api.Status{Node: "m1", Cluster: "prod", Generation: 3})
 	}))
 	srv.TLS = sc
 	srv.StartTLS()
@@ -309,12 +368,18 @@ func ecdsaServer(t *testing.T, dir string) (caFile string, cert tls.Certificate)
 		t.Fatal(err)
 	}
 	caFile = filepath.Join(dir, "ecdsa-ca.pem")
-	os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644)
+	if ferr := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	keyDER, _ := x509.MarshalECPrivateKey(key)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	os.WriteFile(filepath.Join(dir, "classic.crt"), certPEM, 0o644)
-	os.WriteFile(filepath.Join(dir, "classic.key"), keyPEM, 0o600)
+	if ferr := os.WriteFile(filepath.Join(dir, "classic.crt"), certPEM, 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
+	if ferr := os.WriteFile(filepath.Join(dir, "classic.key"), keyPEM, 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	cert, err = tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		t.Fatal(err)
@@ -335,11 +400,11 @@ func TestCLIRefusesClassicalServers(t *testing.T) {
 		hits++
 		switch r.URL.Path {
 		case api.AdminPathNodeInfo:
-			writeJSON(w, api.NodeInfo{Name: "m4", TPMWrapPub: "w", TPMAKPub: "a"})
+			writeJSON(t, w, api.NodeInfo{Name: "m4", TPMWrapPub: "w", TPMAKPub: "a"})
 		case api.WebhookPathPending:
-			writeJSON(w, []api.PendingUnlock{})
+			writeJSON(t, w, []api.PendingUnlock{})
 		default:
-			writeJSON(w, api.Status{Node: "m1"})
+			writeJSON(t, w, api.Status{Node: "m1"})
 		}
 	}))
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, CurvePreferences: pqtls.Curves}
@@ -377,7 +442,9 @@ func stockTang(t *testing.T, cert tls.Certificate, mod func(*tls.Config)) (*http
 	}
 	jwk := jose.JSONWebKey{Key: &priv.PublicKey, Algorithm: "ES512"}
 	var m map[string]any
-	json.Unmarshal(must(jwk.MarshalJSON()), &m)
+	if jerr := json.Unmarshal(must(jwk.MarshalJSON()), &m); jerr != nil {
+		t.Fatal(jerr)
+	}
 	m["key_ops"] = []string{"verify"}
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES512, Key: priv}, (&jose.SignerOptions{}).WithContentType("jwk-set+json"))
 	if err != nil {
@@ -396,7 +463,9 @@ func stockTang(t *testing.T, cert tls.Certificate, mod func(*tls.Config)) (*http
 			return
 		}
 		w.Header().Set("Content-Type", "application/jose+json")
-		w.Write([]byte(adv))
+		if _, werr := w.Write([]byte(adv)); werr != nil {
+			t.Error(werr)
+		}
 	}))
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequestClientCert}
 	if mod != nil {
@@ -420,7 +489,7 @@ func TestThumbprintStockTangOverHTTPS(t *testing.T) {
 	admin := issue(t, caDir, filepath.Join(dir, "alice"), "--cn", "alice", "--client")
 	ecdsaCA, cert := ecdsaServer(t, dir)
 	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(must(os.ReadFile(ecdsaCA)))
+	roots.AppendCertsFromPEM(readTestFile(t, ecdsaCA))
 	sys := Deps{SystemRoots: roots}
 	base := []string{"--tls-cert", admin.Cert, "--tls-key", admin.Key, "--tls-ca", admin.CA, "webhook", "thumbprint"}
 
@@ -440,10 +509,10 @@ func TestThumbprintStockTangOverHTTPS(t *testing.T) {
 
 	for name, mod := range map[string]func(*tls.Config){
 		"classical curves only": func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256} },
-		"TLS 1.2 only":          func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 },
+		"TLS 1.2 only":          func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 }, //nolint:gosec // a TLS 1.2 Tang server the CLI must refuse
 	} {
-		srv, _, seen := stockTang(t, cert, mod)
-		if r := runCLI(t, sys, append(base, srv.URL)...); r.code == 0 || len(*seen) != 0 {
+		modSrv, _, modSeen := stockTang(t, cert, mod)
+		if r = runCLI(t, sys, append(base, modSrv.URL)...); r.code == 0 || len(*modSeen) != 0 {
 			t.Errorf("%s: %d %q", name, r.code, r.out)
 		}
 	}
@@ -468,21 +537,29 @@ func TestEtcdTLSKeepsDefaults(t *testing.T) {
 		t.Fatalf("etcd config is not Go's default: %+v", cfg)
 	}
 	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(must(os.ReadFile(caFile)))
+	pool.AppendCertsFromPEM(readTestFile(t, caFile))
 	var seen *tls.ConnectionState
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = r.TLS
-		json.NewEncoder(w).Encode(map[string]string{})
+		if jerr := json.NewEncoder(w).Encode(map[string]string{}); jerr != nil {
+			t.Error(jerr)
+		}
 	}))
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MaxVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool}
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MaxVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool} //nolint:gosec // a TLS 1.2 etcd-style server the etcd client must still reach
 	srv.StartTLS()
 	defer srv.Close()
 	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}, Timeout: 5 * time.Second}
-	resp, err := hc.Get(srv.URL)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		t.Fatalf("etcd-style TLS 1.2 server with ECDSA certificates: %v", err)
 	}
-	resp.Body.Close()
+	if cerr := resp.Body.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
 	if seen == nil || seen.Version != tls.VersionTLS12 || len(seen.PeerCertificates) != 1 {
 		t.Fatalf("server saw %+v", seen)
 	}

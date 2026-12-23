@@ -11,10 +11,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/google/go-tpm-tools/simulator"
 	"github.com/google/go-tpm/tpm2"
+	"golang.org/x/sys/unix"
 )
 
 func TestDeviceCommandsSurviveSignals(t *testing.T) {
@@ -23,7 +23,11 @@ func TestDeviceCommandsSurviveSignals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tc.Close()
+	defer func() {
+		if cerr := tc.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	}()
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -34,7 +38,10 @@ func TestDeviceCommandsSurviveSignals(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				syscall.Kill(os.Getpid(), syscall.SIGURG)
+				if kerr := syscall.Kill(os.Getpid(), syscall.SIGURG); kerr != nil {
+					t.Error(kerr)
+					return
+				}
 				time.Sleep(20 * time.Microsecond)
 			}
 		}
@@ -80,12 +87,11 @@ func simulatedDevice(t *testing.T, sim *simulator.Simulator) string {
 	if err != nil {
 		t.Skipf("no pseudo-terminal: %v", err)
 	}
-	var unlock int32
-	if err := ptyIoctl(master, syscall.TIOCSPTLCK, unsafe.Pointer(&unlock)); err != nil {
+	if err = unix.IoctlSetPointerInt(master, unix.TIOCSPTLCK, 0); err != nil {
 		t.Fatal(err)
 	}
-	var num uint32
-	if err := ptyIoctl(master, syscall.TIOCGPTN, unsafe.Pointer(&num)); err != nil {
+	num, err := unix.IoctlGetUint32(master, unix.TIOCGPTN)
+	if err != nil {
 		t.Fatal(err)
 	}
 	path := fmt.Sprintf("/dev/pts/%d", num)
@@ -93,8 +99,8 @@ func simulatedDevice(t *testing.T, sim *simulator.Simulator) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var tio syscall.Termios
-	if err := ptyIoctl(slave, syscall.TCGETS, unsafe.Pointer(&tio)); err != nil {
+	tio, err := unix.IoctlGetTermios(slave, unix.TCGETS)
+	if err != nil {
 		t.Fatal(err)
 	}
 	tio.Iflag &^= syscall.IGNBRK | syscall.BRKINT | syscall.PARMRK | syscall.ISTRIP | syscall.INLCR | syscall.IGNCR | syscall.ICRNL | syscall.IXON | syscall.IXOFF
@@ -103,7 +109,7 @@ func simulatedDevice(t *testing.T, sim *simulator.Simulator) string {
 	tio.Cflag &^= syscall.CSIZE | syscall.PARENB
 	tio.Cflag |= syscall.CS8
 	tio.Cc[syscall.VMIN], tio.Cc[syscall.VTIME] = 1, 0
-	if err := ptyIoctl(slave, syscall.TCSETS, unsafe.Pointer(&tio)); err != nil {
+	if err = unix.IoctlSetTermios(slave, unix.TCSETS, tio); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -140,8 +146,12 @@ func simulatedDevice(t *testing.T, sim *simulator.Simulator) string {
 		}
 	}()
 	t.Cleanup(func() {
-		syscall.Close(slave)
-		syscall.Close(master)
+		if err := syscall.Close(slave); err != nil {
+			t.Error(err)
+		}
+		if err := syscall.Close(master); err != nil {
+			t.Error(err)
+		}
 		<-done
 	})
 	return path
@@ -159,13 +169,6 @@ func ptyRead(fd int, b []byte) error {
 			return errors.New("terminal closed")
 		}
 		b = b[n:]
-	}
-	return nil
-}
-
-func ptyIoctl(fd int, req uintptr, arg unsafe.Pointer) error {
-	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg)); e != 0 {
-		return e
 	}
 	return nil
 }

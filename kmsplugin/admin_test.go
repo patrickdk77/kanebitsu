@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"testing"
@@ -71,9 +73,9 @@ func TestAdminUnixSocketRefusesOtherUID(t *testing.T) {
 	e, _ := basicEnv(t, nil)
 	e.p.adminUIDs = []uint32{myUID + 1}
 	c := e.serveAdmin()
-	resp, err := c.Get(unixBase + api.AdminPathStatus)
+	resp, err := doRequest(t, c, http.MethodGet, unixBase+api.AdminPathStatus, "", nil)
 	if err == nil {
-		resp.Body.Close()
+		closeBody(t, resp)
 		t.Fatalf("admin socket answered a uid outside the allow list: %s", resp.Status)
 	}
 	if len(e.logs.lines("closing connection from a uid not allowed")) == 0 {
@@ -134,25 +136,25 @@ func TestAdminMTLS(t *testing.T) {
 		}
 	}
 
-	if resp, err := foreign.Get(base + api.AdminPathStatus); err == nil {
-		resp.Body.Close()
+	if resp, err := doRequest(t, foreign, http.MethodGet, base+api.AdminPathStatus, "", nil); err == nil {
+		closeBody(t, resp)
 		t.Fatalf("certificate from another CA got %s", resp.Status)
 	}
 	noCert := &http.Client{Transport: &http.Transport{TLSClientConfig: admin.Transport.(*http.Transport).TLSClientConfig.Clone()}}
 	noCert.Transport.(*http.Transport).TLSClientConfig.Certificates = nil
-	if resp, err := noCert.Get(base + api.AdminPathChain); err == nil {
-		resp.Body.Close()
+	if resp, err := doRequest(t, noCert, http.MethodGet, base+api.AdminPathChain, "", nil); err == nil {
+		closeBody(t, resp)
 		t.Fatalf("client without a certificate got %s", resp.Status)
 	}
 	if len(e.logs.lines("refused admin request")) == 0 {
 		t.Fatal("refusals not logged")
 	}
 
-	resp, err := admin.Get(base + api.AdminPathStatus)
+	resp, err := doRequest(t, admin, http.MethodGet, base+api.AdminPathStatus, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	closeBody(t, resp)
 	if resp.TLS.Version != tls.VersionTLS13 || !slices.Contains(HybridCurves, resp.TLS.CurveID) {
 		t.Fatalf("negotiated version %x curve %v", resp.TLS.Version, resp.TLS.CurveID)
 	}
@@ -165,10 +167,10 @@ func TestAdminMTLS(t *testing.T) {
 	for name, c := range map[string]*http.Client{
 		"X25519 only":    classical(func(tc *tls.Config) { tc.CurvePreferences = []tls.CurveID{tls.X25519} }),
 		"P-256 only":     classical(func(tc *tls.Config) { tc.CurvePreferences = []tls.CurveID{tls.CurveP256} }),
-		"TLS 1.2 client": classical(func(tc *tls.Config) { tc.MaxVersion = tls.VersionTLS12 }),
+		"TLS 1.2 client": classical(func(tc *tls.Config) { tc.MaxVersion = tls.VersionTLS12 }), //nolint:gosec // a TLS 1.2 client the admin listener must refuse
 	} {
-		if resp, err := c.Get(base + api.AdminPathStatus); err == nil {
-			resp.Body.Close()
+		if resp, err := doRequest(t, c, http.MethodGet, base+api.AdminPathStatus, "", nil); err == nil {
+			closeBody(t, resp)
 			t.Errorf("%s finished the handshake: %s", name, resp.Status)
 		}
 	}
@@ -190,8 +192,8 @@ func TestAdminRefusesECDSAClientCert(t *testing.T) {
 	}
 	c, k := pki.issueECDSA(t, "alice")
 	ecdsaAdmin := pki.clientWith(t, c, k)
-	if resp, err := ecdsaAdmin.Get(base + api.AdminPathStatus); err == nil {
-		resp.Body.Close()
+	if resp, err := doRequest(t, ecdsaAdmin, http.MethodGet, base+api.AdminPathStatus, "", nil); err == nil {
+		closeBody(t, resp)
 		t.Fatalf("ECDSA admin certificate from the trusted CA got %s", resp.Status)
 	}
 
@@ -201,21 +203,19 @@ func TestAdminRefusesECDSAClientCert(t *testing.T) {
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(pki.pem)
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	ts.TLS = &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		ClientCAs:    pool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	defer ln.Close()
-	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	resp, err := ecdsaAdmin.Get("https://" + ln.Addr().String() + "/")
+	ts.StartTLS()
+	defer ts.Close()
+	resp, err := doRequest(t, ecdsaAdmin, http.MethodGet, ts.URL+"/", "", nil)
 	if err != nil {
 		t.Fatalf("control: a server without the ML-DSA rule refused the ECDSA certificate too: %v", err)
 	}
-	resp.Body.Close()
+	closeBody(t, resp)
 }
 
 func TestPeerClientRefusesClassicalServer(t *testing.T) {
@@ -233,18 +233,19 @@ func TestPeerClientRefusesClassicalServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	serve := func(cert tls.Certificate, curves []tls.CurveID) string {
-		ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(api.ChainResponse{Chain: []api.SignedRecord{}}); encErr != nil {
+				t.Error(encErr)
+			}
+		}))
+		ts.TLS = &tls.Config{
 			Certificates:     []tls.Certificate{cert},
 			CurvePreferences: curves,
-		})
-		if err != nil {
-			t.Fatal(err)
 		}
-		t.Cleanup(func() { ln.Close() })
-		go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(w, api.ChainResponse{Chain: []api.SignedRecord{}})
-		}))
-		return "https://" + ln.Addr().String()
+		ts.StartTLS()
+		t.Cleanup(ts.Close)
+		return ts.URL
 	}
 	classicalCurves := serve(mldsaCert, []tls.CurveID{tls.X25519, tls.CurveP256})
 	ecdsaServer := serve(ecdsaCert, HybridCurves)
@@ -274,11 +275,15 @@ func TestRunAdminSocketAllowsOwnUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []uint32{0}
-	if uid := uint32(os.Geteuid()); uid != 0 {
+	want := []int{0}
+	if uid := os.Geteuid(); uid != 0 {
 		want = append(want, uid)
 	}
-	if !slices.Equal(p.adminUIDs, want) {
+	got := make([]int, 0, len(p.adminUIDs))
+	for _, u := range p.adminUIDs {
+		got = append(got, int(u))
+	}
+	if !slices.Equal(got, want) {
 		t.Fatalf("admin socket UIDs %v, want %v", p.adminUIDs, want)
 	}
 	ctx, cancel := context.WithCancel(t.Context())

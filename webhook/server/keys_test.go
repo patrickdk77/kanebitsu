@@ -16,7 +16,7 @@ func dirNames(t *testing.T, dir string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out []string
+	out := make([]string, 0, len(ents))
 	for _, e := range ents {
 		out = append(out, e.Name())
 	}
@@ -51,7 +51,7 @@ func loadOK(t *testing.T, dir string, wantCreated int) *KeyStore {
 	}
 	names := dirNames(t, dir)
 	for _, n := range names {
-		if fi, err := os.Stat(filepath.Join(dir, n)); err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 || fi.Mode().Perm() != 0o600 {
+		if fi, statErr := os.Stat(filepath.Join(dir, n)); statErr != nil || !fi.Mode().IsRegular() || fi.Size() == 0 || fi.Mode().Perm() != 0o600 {
 			t.Fatalf("dir holds %v; %s is not a non-empty 0600 file", names, n)
 		}
 	}
@@ -208,4 +208,12 @@ func TestKeyDirRefusesOperatorMistakes(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(dir, "AAAA.kem"), nil)
 	refused("empty ML-KEM key file", dir, "AAAA.kem")
+}
+
+func writeNewKey(dir, alg string) (string, error) {
+	f, err := newTangKey(alg)
+	if err != nil {
+		return "", err
+	}
+	return f.name, writeKeyFile(dir, f.name, f.data)
 }

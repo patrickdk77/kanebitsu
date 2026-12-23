@@ -67,13 +67,36 @@ func (s *syncBuffer) lines(substr string) []string {
 	return out
 }
 
+func doRequest(t *testing.T, c *http.Client, method, url, contentType string, body io.Reader) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, url, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return c.Do(req)
+}
+
+func closeBody(t *testing.T, resp *http.Response) {
+	t.Helper()
+	if err := resp.Body.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
 func shortDir(t *testing.T) string {
 	t.Helper()
 	d, err := os.MkdirTemp("", "swk")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(d) })
+	t.Cleanup(func() {
+		if err := os.RemoveAll(d); err != nil {
+			t.Error(err)
+		}
+	})
 	return d
 }
 
@@ -247,12 +270,16 @@ func (e *env) serveKMS(allow []uint32) kmsapi.KeyManagementServiceClient {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	go e.p.ServeKMS(peercred.Wrap(ln, allow, e.p.log))
+	e.serve(func() error { return e.p.ServeKMS(peercred.Wrap(ln, allow, e.p.log)) })
 	conn, err := grpc.NewClient("unix://"+e.cfg.KMSSocket, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	e.t.Cleanup(func() { conn.Close() })
+	e.t.Cleanup(func() {
+		if cerr := conn.Close(); cerr != nil {
+			e.t.Error(cerr)
+		}
+	})
 	return kmsapi.NewKeyManagementServiceClient(conn)
 }
 
@@ -262,8 +289,19 @@ func (e *env) serveAdmin() *http.Client {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	go e.p.ServeAdmin(peercred.Wrap(ln, e.p.adminUIDs, e.p.log), true)
+	e.serve(func() error { return e.p.ServeAdmin(peercred.Wrap(ln, e.p.adminUIDs, e.p.log), true) })
 	return unixClient(e.cfg.AdminSocket)
+}
+
+func (e *env) serve(run func() error) {
+	errc := make(chan error, 1)
+	go func() { errc <- run() }()
+	e.t.Cleanup(func() {
+		e.p.Close()
+		if err := <-errc; err != nil {
+			e.t.Error(err)
+		}
+	})
 }
 
 func (e *env) servePeer() string {
@@ -272,11 +310,12 @@ func (e *env) servePeer() string {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(e.t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	go e.p.ServeAdmin(tls.NewListener(ln, tc), false)
+	e.serve(func() error { return e.p.ServeAdmin(tls.NewListener(ln, tc), false) })
 	return "https://" + ln.Addr().String()
 }
 
@@ -302,7 +341,7 @@ func doJSON(t *testing.T, c *http.Client, method, url string, in, out any) (int,
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, url, body)
+	req, err := http.NewRequestWithContext(t.Context(), method, url, body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +349,7 @@ func doJSON(t *testing.T, c *http.Client, method, url string, in, out any) (int,
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, url, err)
 	}
-	defer resp.Body.Close()
+	defer closeBody(t, resp)
 	b, _ := io.ReadAll(resp.Body)
 	if out != nil && resp.StatusCode/100 == 2 {
 		if err := json.Unmarshal(b, out); err != nil {
@@ -426,4 +465,10 @@ func (p *testPKI) clientWith(t *testing.T, certPEM, keyPEM []byte) *http.Client 
 		Timeout:   10 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: pool}},
 	}
+}
+
+func (p *Plugin) watch() <-chan struct{} {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.changed
 }

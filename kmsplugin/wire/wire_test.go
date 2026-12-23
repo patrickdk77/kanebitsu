@@ -112,7 +112,7 @@ func TestBuildRegistersBackends(t *testing.T) {
 	r := &recorder{}
 	dev := &testTPM{}
 	cfg := testConfig(t)
-	cfg.GCPKMS = &kmsplugin.GCPKMSConfig{CredentialsFile: "/etc/kanebitsu/gcp.json"}
+	cfg.GCPKMS = &kmsplugin.GCPKMSConfig{CredentialsFile: "/etc/kanebitsu/gcp.json"} //nolint:gosec // test credential file paths, not credentials
 	cfg.AzureKV = &kmsplugin.AzureKVConfig{TenantID: "t", ClientID: "c", FederatedTokenFile: "/run/tok"}
 	d, err := build(context.Background(), cfg, log, fakeBackends(r, dev, nil))
 	if err != nil {
@@ -136,7 +136,7 @@ func TestBuildRegistersBackends(t *testing.T) {
 		t.Fatal("tang has no HTTP client")
 	}
 	checkTangClient(t, r.tang.Config.HTTPClient, false)
-	wantEnv := map[string]string{
+	wantEnv := map[string]string{ //nolint:gosec // test credential file paths, not credentials
 		"GOOGLE_APPLICATION_CREDENTIALS": "/etc/kanebitsu/gcp.json",
 		"AZURE_TENANT_ID":                "t",
 		"AZURE_CLIENT_ID":                "c",
@@ -160,7 +160,9 @@ func TestBuildRegistersBackends(t *testing.T) {
 			t.Errorf("no warning for missing %s backend", typ)
 		}
 	}
-	d.Close()
+	if err = d.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if !dev.closed {
 		t.Fatal("Close did not close the TPM")
 	}
@@ -202,7 +204,7 @@ func TestBuildWithoutTPM(t *testing.T) {
 
 	cfg.GenerationStore = kmsplugin.GenerationStoreTPMNV
 	cfg.TPM.NVIndex = 0x01805357
-	if _, err := build(context.Background(), cfg, slog.New(slog.DiscardHandler), fakeBackends(r, nil, errors.New("no device"))); err == nil {
+	if _, err = build(context.Background(), cfg, slog.New(slog.DiscardHandler), fakeBackends(r, nil, errors.New("no device"))); err == nil {
 		t.Fatal("tpm-nv generation store without a TPM was accepted")
 	}
 	dev := &testTPM{}
@@ -231,8 +233,10 @@ func TestTangClientTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Tang.CAFile = filepath.Join(t.TempDir(), "ca.pem")
-	os.WriteFile(cfg.Tang.CAFile, ca, 0o600)
-	if _, err := build(context.Background(), cfg, slog.New(slog.DiscardHandler), fakeBackends(r, &testTPM{}, nil)); err != nil {
+	if err = os.WriteFile(cfg.Tang.CAFile, ca, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = build(context.Background(), cfg, slog.New(slog.DiscardHandler), fakeBackends(r, &testTPM{}, nil)); err != nil {
 		t.Fatal(err)
 	}
 	checkTangClient(t, r.tang.Config.HTTPClient, false)
@@ -240,11 +244,13 @@ func TestTangClientTLS(t *testing.T) {
 		t.Fatal("tang.caFile did not reach the tang slot")
 	}
 
-	if _, err := tangCARoots(filepath.Join(t.TempDir(), "missing.pem")); err == nil {
+	if _, err = tangCARoots(filepath.Join(t.TempDir(), "missing.pem")); err == nil {
 		t.Fatal("missing CA file accepted")
 	}
 	bad := filepath.Join(t.TempDir(), "bad.pem")
-	os.WriteFile(bad, []byte("not pem"), 0o600)
+	if err = os.WriteFile(bad, []byte("not pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tangCARoots(bad); err == nil {
 		t.Fatal("CA file without certificates accepted")
 	}
@@ -310,7 +316,9 @@ func TestBuildPassesTangServers(t *testing.T) {
 	files := map[string]string{}
 	for n, b := range map[string][]byte{"ca.pem": caPEM, "tls.crt": cert, "tls.key": key, "bad-ca.pem": []byte("not pem")} {
 		files[n] = filepath.Join(dir, n)
-		os.WriteFile(files[n], b, 0o600)
+		if err = os.WriteFile(files[n], b, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	servers := []kmsplugin.TangServer{
 		{URL: "https://unlock.example:8443", CA: files["ca.pem"], ServerCertSHA256: strings.Repeat("ab", 32), Cert: files["tls.crt"], Key: files["tls.key"]},
@@ -319,11 +327,11 @@ func TestBuildPassesTangServers(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Tang.Servers = servers
 	cfg.BootstrapSigners = api.SignerSet{Threshold: 1, Keys: []api.SignerKey{{ID: "a", Type: api.SignerTypeSSH, Public: "k"}}}
-	if err := cfg.Validate(); err != nil {
+	if err = cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	r := &recorder{}
-	if _, err := build(context.Background(), cfg, slog.New(slog.DiscardHandler), fakeBackends(r, &testTPM{}, nil)); err != nil {
+	if _, err = build(context.Background(), cfg, slog.New(slog.DiscardHandler), fakeBackends(r, &testTPM{}, nil)); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(r.tang.Servers, servers) {

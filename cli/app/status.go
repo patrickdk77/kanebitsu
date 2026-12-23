@@ -28,8 +28,7 @@ func (a *App) statusCmd() *cobra.Command {
 					if err != nil {
 						return err
 					}
-					printStatus(a.deps.Stdout, c.Name, st)
-					return nil
+					return printStatus(a.deps.Stdout, c.Name, st)
 				})
 			}
 			cs, err := a.everyMaster()
@@ -39,15 +38,21 @@ func (a *App) statusCmd() *cobra.Command {
 			failed := 0
 			for i, c := range cs {
 				if i > 0 {
-					fmt.Fprintln(a.deps.Stdout)
+					if _, werr := fmt.Fprintln(a.deps.Stdout); werr != nil {
+						return werr
+					}
 				}
 				st, err := c.Status(ctx)
 				if err != nil {
 					failed++
-					fmt.Fprintf(a.deps.Stdout, "%s: %v\n", c.Name, err)
+					if _, werr := fmt.Fprintf(a.deps.Stdout, "%s: %v\n", c.Name, err); werr != nil {
+						return werr
+					}
 					continue
 				}
-				printStatus(a.deps.Stdout, c.Name, st)
+				if err = printStatus(a.deps.Stdout, c.Name, st); err != nil {
+					return err
+				}
 			}
 			if failed > 0 {
 				return fmt.Errorf("%d of %d masters did not answer", failed, len(cs))
@@ -59,30 +64,45 @@ func (a *App) statusCmd() *cobra.Command {
 	return cmd
 }
 
-func printStatus(w io.Writer, name string, st api.Status) {
+func printStatus(w io.Writer, name string, st api.Status) error {
 	active := st.Active
 	if active == "" {
 		active = "none loaded"
 	}
-	fmt.Fprintf(w, "%s: node %s, cluster %s, generation %d, active %s\n", name, st.Node, st.Cluster, st.Generation, active)
+	if _, err := fmt.Fprintf(w, "%s: node %s, cluster %s, generation %d, active %s\n", name, st.Node, st.Cluster, st.Generation, active); err != nil {
+		return err
+	}
 	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "  KEY\tSTATE\tLOADED\tVIA\tERROR")
+	if _, err := fmt.Fprintln(tw, "  KEY\tSTATE\tLOADED\tVIA\tERROR"); err != nil {
+		return err
+	}
 	for _, k := range st.Keys {
 		loaded := "no"
 		if k.Loaded {
 			loaded = "yes"
 		}
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", k.ID, k.State, loaded, strings.Join(k.UnlockedVia, ","), strings.ReplaceAll(k.Error, "\n", "; "))
+		if _, err := fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", k.ID, k.State, loaded, strings.Join(k.UnlockedVia, ","), strings.ReplaceAll(k.Error, "\n", "; ")); err != nil {
+			return err
+		}
 	}
-	tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
 	if len(st.Pending) > 0 {
-		fmt.Fprintln(w, "  pending operator slots:")
+		if _, err := fmt.Fprintln(w, "  pending operator slots:"); err != nil {
+			return err
+		}
 		tw = tabwriter.NewWriter(w, 2, 4, 2, ' ', 0)
 		for _, p := range st.Pending {
-			fmt.Fprintf(tw, "    %s\t%s\t%s\t%s\n", p.KeyID, p.SlotID, p.Type, slotLabel(p))
+			if _, err := fmt.Fprintf(tw, "    %s\t%s\t%s\t%s\n", p.KeyID, p.SlotID, p.Type, slotLabel(p)); err != nil {
+				return err
+			}
 		}
-		tw.Flush()
+		if err := tw.Flush(); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func slotLabel(p api.PendingSlot) string {
@@ -115,7 +135,7 @@ func (a *App) unlock(ctx context.Context, keyID, slotID string) error {
 	if err != nil {
 		return err
 	}
-	out := a.deps.Stdout
+	out := &progressWriter{w: a.deps.Stdout}
 	inputs := map[string]*api.UnlockRequest{}
 	skipped := map[string]error{}
 	defer func() {
@@ -130,7 +150,7 @@ func (a *App) unlock(ctx context.Context, keyID, slotID string) error {
 		st, err := c.Status(ctx)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s: %v", c.Name, err))
-			fmt.Fprintf(out, "%s: %v\n", c.Name, err)
+			out.printf("%s: %v\n", c.Name, err)
 			continue
 		}
 		sent := 0
@@ -161,7 +181,7 @@ func (a *App) unlock(ctx context.Context, keyID, slotID string) error {
 			}
 			if err != nil {
 				skipped[ref] = err
-				fmt.Fprintf(out, "%s: %s: %v\n", c.Name, ref, err)
+				out.printf("%s: %s: %v\n", c.Name, ref, err)
 				continue
 			}
 			if req == nil {
@@ -171,19 +191,19 @@ func (a *App) unlock(ctx context.Context, keyID, slotID string) error {
 			if err != nil {
 				delete(inputs, ref)
 				problems = append(problems, fmt.Sprintf("%s: %s: %v", c.Name, ref, err))
-				fmt.Fprintf(out, "%s: %s: %v\n", c.Name, ref, err)
+				out.printf("%s: %s: %v\n", c.Name, ref, err)
 				continue
 			}
 			sent++
 			sentKeys[ps.KeyID] = true
-			fmt.Fprintf(out, "%s: sent %s (%s)\n", c.Name, ref, ps.Type)
+			out.printf("%s: sent %s (%s)\n", c.Name, ref, ps.Type)
 			if resp.Status.Node != "" || len(resp.Status.Keys) > 0 {
 				st = resp.Status
 			}
 		}
 		if verifyErr != nil {
 			problems = append(problems, fmt.Sprintf("%s: %v", c.Name, verifyErr))
-			fmt.Fprintf(out, "%s: %v\n", c.Name, verifyErr)
+			out.printf("%s: %v\n", c.Name, verifyErr)
 			continue
 		}
 		for _, k := range st.Keys {
@@ -204,19 +224,19 @@ func (a *App) unlock(ctx context.Context, keyID, slotID string) error {
 					problems = append(problems, fmt.Sprintf("%s: %s is %s", c.Name, k.ID, state))
 				}
 			}
-			fmt.Fprintf(out, "%s: %s %s\n", c.Name, k.ID, state)
+			out.printf("%s: %s %s\n", c.Name, k.ID, state)
 		}
 		if sent == 0 {
-			fmt.Fprintf(out, "%s: nothing sent\n", c.Name)
+			out.printf("%s: nothing sent\n", c.Name)
 		}
 	}
 	if (keyID != "" || slotID != "") && !matched && len(problems) == 0 {
-		return fmt.Errorf("no pending operator slot matches")
+		return errors.Join(errors.New("no pending operator slot matches"), out.err)
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("unlock incomplete: %s", strings.Join(problems, "; "))
+		return errors.Join(fmt.Errorf("unlock incomplete: %s", strings.Join(problems, "; ")), out.err)
 	}
-	return nil
+	return out.err
 }
 
 func (a *App) unlockRecord(ctx context.Context, c *adminclient.Client, st api.Status) (*api.Record, error) {
@@ -294,4 +314,16 @@ func (a *App) operatorInput(cache map[string]*api.UnlockRequest, rec *api.Record
 	}
 	cache[ref] = req
 	return req, nil
+}
+
+type progressWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (p *progressWriter) printf(format string, args ...any) {
+	if p.err != nil {
+		return
+	}
+	_, p.err = fmt.Fprintf(p.w, format, args...)
 }

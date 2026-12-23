@@ -13,7 +13,7 @@ import (
 
 const (
 	DriverName      = "secrets.kanebitsu"
-	TokenAudience   = "sts.amazonaws.com"
+	TokenAudience   = "sts.amazonaws.com" //nolint:gosec // a token audience name, not a credential
 	RoleAnnotation  = "eks.amazonaws.com/role-arn"
 	AzureAudience   = "api://AzureADTokenExchange"
 	DefaultFileMode = os.FileMode(0o440)
@@ -28,7 +28,7 @@ const (
 	AttrPodUID         = "csi.storage.k8s.io/pod.uid"
 	AttrEphemeral      = "csi.storage.k8s.io/ephemeral"
 	AttrServiceAccount = "csi.storage.k8s.io/serviceAccount.name"
-	AttrTokens         = "csi.storage.k8s.io/serviceAccount.tokens"
+	AttrTokens         = "csi.storage.k8s.io/serviceAccount.tokens" //nolint:gosec // the CSI attribute key for tokens, not a credential
 )
 
 type VolumeAttributes struct {

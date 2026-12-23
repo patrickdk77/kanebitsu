@@ -73,7 +73,7 @@ func WebhookTLSConfig(s WebhookTLS, systemRoots *x509.CertPool) (*tls.Config, er
 		Certificates: base.Certificates,
 		RootCAs:      base.RootCAs,
 		// The pin replaces chain verification when no CA is set. VerifyConnection still runs.
-		InsecureSkipVerify: s.CA == "",
+		InsecureSkipVerify: s.CA == "", //nolint:gosec // pin-only TLS has no CA to verify against; VerifyConnection checks the pin
 		VerifyConnection:   func(cs tls.ConnectionState) error { return checkPin(cs, pin, time.Now()) },
 	}), nil
 }

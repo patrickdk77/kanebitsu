@@ -26,7 +26,7 @@ import (
 const (
 	appRole        = "arn:aws:iam::111122223333:role/team-a-app"
 	batchRole      = "arn:aws:iam::111122223333:role/team-a-batch"
-	secretID       = "team-a/db-password"
+	secretID       = "team-a/db-password" //nolint:gosec // a test secret name, not a credential
 	allowTTL       = 25 * time.Second
 	checkIntv      = 10 * time.Second
 	perPodAllowTTL = time.Minute
@@ -83,7 +83,9 @@ func startAgentCluster(t *testing.T, allowTTL, checkInterval time.Duration, agen
 	}
 	t.Cleanup(func() {
 		left := mountsUnder(dir)
-		releaseMounts(dir)
+		if rerr := releaseMounts(dir); rerr != nil {
+			t.Error(rerr)
+		}
 		if len(left) > 0 {
 			t.Errorf("mounts left under %s: %v", dir, left)
 		}
@@ -91,7 +93,9 @@ func startAgentCluster(t *testing.T, allowTTL, checkInterval time.Duration, agen
 			t.Logf("logs and state kept in %s", dir)
 			return
 		}
-		os.RemoveAll(dir)
+		if ferr := os.RemoveAll(dir); ferr != nil {
+			t.Error(ferr)
+		}
 	})
 	e := &agentCluster{t: t, results: map[string]string{}}
 	t.Cleanup(e.report)
@@ -176,7 +180,7 @@ func startAgentCluster(t *testing.T, allowTTL, checkInterval time.Duration, agen
 // with TokenRequest and writes a kubeconfig that carries it.
 func (e *agentCluster) agentKubeconfig(rbacPath string) string {
 	h := e.h
-	raw, err := os.ReadFile(rbacPath)
+	raw, err := os.ReadFile(filepath.Clean(rbacPath))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -199,9 +203,9 @@ func (e *agentCluster) agentKubeconfig(rbacPath string) string {
 			"/api/v1/namespaces/team-a/serviceaccounts/app",
 			"/apis/discovery.k8s.io/v1/namespaces/" + agentNS + "/endpointslices?labelSelector=" + url.QueryEscape("kubernetes.io/service-name="+peerService),
 		} {
-			code, body, err := h.apiRaw("GET", p, tok.Token, "", nil)
-			if err != nil {
-				return err
+			code, body, apiErr := h.apiRaw("GET", p, tok.Token, "", nil)
+			if apiErr != nil {
+				return apiErr
 			}
 			if code != 200 {
 				return fmt.Errorf("GET %s: %d %s", p, code, statusMessage(body))
@@ -314,7 +318,10 @@ func (e *agentCluster) finish() {
 		for i := 1; i <= e.h.runs[a.name]; i++ {
 			p := e.h.path(fmt.Sprintf("logs/%s-%d.log", a.name, i))
 			errLines = append(errLines, logLines(p, `"level":"ERROR"`)...)
-			b, _ := os.ReadFile(p)
+			b, rerr := readIn(filepath.Dir(p), filepath.Base(p))
+			if rerr != nil {
+				e.t.Error(rerr)
+			}
 			for _, l := range strings.Split(string(b), "\n") {
 				if strings.Contains(strings.ToLower(l), "forbidden") || strings.Contains(l, "endpointslice cache did not sync") {
 					apiLines = append(apiLines, l)
@@ -383,9 +390,13 @@ func TestNodeAgent(t *testing.T) {
 		mode = fi.Mode().Perm()
 	}
 	var st syscall.Stat_t
-	syscall.Stat(filepath.Join(a1.target, secretFn), &st)
+	if err := syscall.Stat(filepath.Join(a1.target, secretFn), &st); err != nil {
+		t.Error(err)
+	}
 	var sfs syscall.Statfs_t
-	syscall.Statfs(a1.target, &sfs)
+	if err := syscall.Statfs(a1.target, &sfs); err != nil {
+		t.Error(err)
+	}
 	check("file holds the value and first open makes no call", got == "value-1" && since(d, "", "", "", "") == 0,
 		"read %q, calls %d", got, since(d, "", "", "", ""))
 	check("file mode, group and read-only bind", mode == 0o440 && st.Gid == mountGroup && sfs.Flags&1 != 0,

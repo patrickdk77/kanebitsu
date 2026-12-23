@@ -72,12 +72,12 @@ func TLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
 	return pqtls.ClientConfig(pqtls.Files{Cert: certFile, Key: keyFile, CA: caFile}, "")
 }
 
-func do(ctx context.Context, hc *http.Client, method, url string, in, out any) error {
+func do(ctx context.Context, hc *http.Client, method, url string, in, out any) (err error) {
 	var body io.Reader
 	if in != nil {
-		b, err := json.Marshal(in)
-		if err != nil {
-			return err
+		b, merr := json.Marshal(in)
+		if merr != nil {
+			return merr
 		}
 		body = bytes.NewReader(b)
 	}
@@ -93,7 +93,9 @@ func do(ctx context.Context, hc *http.Client, method, url string, in, out any) e
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
 		return err

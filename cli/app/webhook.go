@@ -32,18 +32,24 @@ func (a *App) webhookCmd() *cobra.Command {
 				return a.webhookErr(err)
 			}
 			if len(list) == 0 {
-				fmt.Fprintln(a.deps.Stdout, "no pending unlock requests")
+				if _, werr := fmt.Fprintln(a.deps.Stdout, "no pending unlock requests"); werr != nil {
+					return werr
+				}
 				return nil
 			}
 			tw := tabwriter.NewWriter(a.deps.Stdout, 2, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tCLUSTER\tNODE\tKEY\tSLOT\tATTESTED\tRECEIVED\tREMOTE\tSIGNERS")
+			if _, werr := fmt.Fprintln(tw, "ID\tCLUSTER\tNODE\tKEY\tSLOT\tATTESTED\tRECEIVED\tREMOTE\tSIGNERS"); werr != nil {
+				return werr
+			}
 			for _, p := range list {
 				signers := strings.Join(p.Signers, ",")
 				if signers == "" {
 					signers = "-"
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\n", p.ID, p.Context.Cluster, p.Context.Node,
-					p.Context.KeyID, p.Context.SlotID, p.Attested, p.Received.UTC().Format(time.RFC3339), p.Remote, signers)
+				if _, werr := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\n", p.ID, p.Context.Cluster, p.Context.Node,
+					p.Context.KeyID, p.Context.SlotID, p.Attested, p.Received.UTC().Format(time.RFC3339), p.Remote, signers); werr != nil {
+					return werr
+				}
 			}
 			return tw.Flush()
 		},
@@ -85,7 +91,7 @@ func (a *App) webhookCmd() *cobra.Command {
 			body := entry.Approval
 			if len(body) > 0 {
 				var ap api.Approval
-				if err := json.Unmarshal(body, &ap); err != nil {
+				if err = json.Unmarshal(body, &ap); err != nil {
 					return fmt.Errorf("%s: approval body from the webhook: %w", args[0], err)
 				}
 				if ap.ID != args[0] {
@@ -107,9 +113,10 @@ func (a *App) webhookCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			out := &progressWriter{w: a.deps.Stdout}
 			var inputs []api.SealedInput
 			if !deny && (len(passwordSlots) > 0 || len(a.cfg.Identities) > 0 && len(list[idx].Context.Operator) > 0) {
-				if inputs, err = a.relayInputs(ctx, list[idx], chainFile, passwordSlots); err != nil {
+				if inputs, err = a.relayInputs(ctx, out, list[idx], chainFile, passwordSlots); err != nil {
 					return err
 				}
 			}
@@ -128,8 +135,8 @@ func (a *App) webhookCmd() *cobra.Command {
 				}
 				msg += fmt.Sprintf(", with input for %s sealed to node %s", strings.Join(ids, ", "), list[idx].Context.Node)
 			}
-			fmt.Fprintln(a.deps.Stdout, msg)
-			return nil
+			out.printf("%s\n", msg)
+			return out.err
 		},
 	}
 	approve.Flags().BoolVar(&deny, "deny", false, "deny instead of approve")
@@ -158,12 +165,16 @@ func (a *App) webhookCmd() *cobra.Command {
 				return err
 			}
 			for _, tp := range tps {
-				fmt.Fprintf(a.deps.Stdout, "thp %s\n", tp)
+				if _, werr := fmt.Fprintf(a.deps.Stdout, "thp %s\n", tp); werr != nil {
+					return werr
+				}
 			}
 			if kem == "" {
-				kem = "none"
+				kem = noneText
 			}
-			fmt.Fprintf(a.deps.Stdout, "kem %s\n", kem)
+			if _, werr := fmt.Fprintf(a.deps.Stdout, "kem %s\n", kem); werr != nil {
+				return werr
+			}
 			return nil
 		},
 	}
@@ -191,7 +202,9 @@ func (a *App) signerCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintln(a.deps.Stdout, string(data))
+			if _, werr := fmt.Fprintln(a.deps.Stdout, string(data)); werr != nil {
+				return werr
+			}
 			return nil
 		},
 	}
@@ -227,7 +240,9 @@ func (a *App) signerCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintln(a.deps.Stdout, string(data))
+			if _, werr := fmt.Fprintln(a.deps.Stdout, string(data)); werr != nil {
+				return werr
+			}
 			return nil
 		},
 	}

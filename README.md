@@ -91,14 +91,16 @@ The libraries behind them have their own pages. [docs/keyring.md](docs/keyring.m
 
 kanebitsu has not shipped. Two code reviews read every file, and every finding they raised is fixed. It has not run against a real TPM or a real cloud account.
 
+GitHub Actions runs vet, the tests, the race detector, golangci-lint and govulncheck on every module for every push and pull request. It also builds the release binaries for amd64 and arm64 and runs the end-to-end tests below against real etcd and kube-apiserver. A `v` tag publishes the binaries and the amd64 and arm64 images, see [docs/packaging.md](docs/packaging.md).
+
 | Module | Tests | How they run | Not covered yet |
 |---|---|---|---|
-| keyring | 52 pass | unit tests, race detector | ed25519-sk keys through ssh-agent |
+| keyring | 53 pass | unit tests, race detector | ed25519-sk keys through ssh-agent |
 | slots/tpm | 28 pass, 2 skip | the go-tpm-tools reference TPM simulator, and a swtpm vTPM through the kernel TPM driver in a KVM guest | a hardware TPM, TPMs without SHA-512, NV write throttling |
-| slots/soft | 34 pass, 1 skip | local fakes of the AWS, GCP and Azure wire protocols, and a test age plugin | real cloud calls, a hardware age plugin, the Managed HSM AES path against the real service |
+| slots/soft | 35 pass, 1 skip | local fakes of the AWS, GCP and Azure wire protocols, and a test age plugin | real cloud calls, a hardware age plugin, the Managed HSM AES path against the real service |
 | webhook | 77 pass | unit tests, an independent Go Tang server and clevis client, TPM simulator quotes, real ML-DSA approval signatures | stock tangd and the clevis scripts |
-| kmsplugin | 61 pass | fake backends, the real keyring, the end-to-end tests, kind | hardware TPM and cloud KMS backends |
-| cli | 62 pass | fake plugin and webhook, the end-to-end tests, kind | terminal prompts |
+| kmsplugin | 62 pass | fake backends, the real keyring, the end-to-end tests, kind | hardware TPM and cloud KMS backends |
+| cli | 63 pass | fake plugin and webhook, the end-to-end tests, kind | terminal prompts |
 | pqtls | 5 pass | unit tests, race detector | |
 | nodeagent | 63 pass, 6 skip | fakes. The 6 tests that need root run in a KVM guest | |
 | nodeagent/source | 70 pass | fakes at the HTTP layer for every cloud call | real cloud calls |
@@ -122,7 +124,9 @@ make vet
 make test
 ```
 
-`scripts/env.sh` caps each process at 8 GiB of address space and sets `GOFLAGS=-p=4`. The targets skip it unless you set `GO_ENV`, for example `make test GO_ENV='source scripts/env.sh &&'`. `make build` runs `CGO_ENABLED=0 go build -trimpath -buildmode=pie -ldflags "-s -w"`.
+`scripts/env.sh` caps each process at 8 GiB of address space and sets `GOFLAGS=-p=4`. The targets skip it unless you set `GO_ENV`, for example `make test GO_ENV='source scripts/env.sh &&'`. `make build` runs `CGO_ENABLED=0 go build -trimpath -buildmode=pie -ldflags "-s -w -X main.version=$(VERSION)"`. `VERSION` defaults to the `git describe --tags --always --dirty` output, and every binary prints it with `-version`, or `--version` for the CLI.
+
+`make lint`, `make vulncheck` and `make gosec` run golangci-lint, govulncheck and gosec over every module, and `make update` runs `go get -u -t` and `go mod tidy` in every module. `make release`, `make images` and `make buildx` build the downloads and the images. [docs/packaging.md](docs/packaging.md) covers these targets, the CI jobs and how to cut a release.
 
 `make test` and `make vet` run every module, `pqtls` and `e2e` included. The end-to-end tests need etcd and kube-apiserver binaries in `KANEBITSU_E2E_BIN` and skip without them, so a plain `make test` skips them. Run them on their own, with a longer timeout. The two node agent tests also need root, so run those in [test/vm](test/vm/README.md):
 

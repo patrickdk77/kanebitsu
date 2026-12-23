@@ -106,9 +106,9 @@ func parseSignerPublic(key api.SignerKey) (any, []byte, error) {
 			return nil, nil, fmt.Errorf("signer %s: public key is not base64: %w", key.ID, err)
 		}
 		if a.isMLDSA() {
-			pub, err := parseMLDSAPublic(a, key.Alg, der)
-			if err != nil {
-				return nil, nil, fmt.Errorf("signer %s: %w", key.ID, err)
+			pub, perr := parseMLDSAPublic(a, key.Alg, der)
+			if perr != nil {
+				return nil, nil, fmt.Errorf("signer %s: %w", key.ID, perr)
 			}
 			return pub, pub.Bytes(), nil
 		}
@@ -161,11 +161,11 @@ func VerifySignature(key api.SignerKey, namespace string, msg, sig []byte) error
 		return err
 	}
 	if key.Type == api.SignerTypeSSH {
-		s, err := sshsig.ParseSignature(sig)
-		if err != nil {
-			return fmt.Errorf("signer %s: %w", key.ID, err)
+		s, serr := sshsig.ParseSignature(sig)
+		if serr != nil {
+			return fmt.Errorf("signer %s: %w", key.ID, serr)
 		}
-		if err := sshsig.Verify(bytes.NewReader(msg), s, pub.(ssh.PublicKey), sshsig.HashSHA512, namespace); err != nil {
+		if err = sshsig.Verify(bytes.NewReader(msg), s, pub.(ssh.PublicKey), sshsig.HashSHA512, namespace); err != nil {
 			return fmt.Errorf("signer %s: %w", key.ID, err)
 		}
 		return nil
@@ -330,6 +330,7 @@ func VerifyChain(bootstrap api.SignerSet, chain []api.SignedRecord, gen api.Gene
 		return nil, errors.New("empty chain")
 	}
 	var prev *api.Record
+	var prevBody []byte
 	for i, sr := range chain {
 		trust := bootstrap
 		if prev != nil {
@@ -347,7 +348,7 @@ func VerifyChain(bootstrap api.SignerSet, chain []api.SignedRecord, gen api.Gene
 				return nil, errors.New("record 1: parent must be empty")
 			}
 		} else {
-			if want := BodyHash(chain[i-1].Body); r.Parent != want {
+			if want := BodyHash(prevBody); r.Parent != want {
 				return nil, fmt.Errorf("record %d: parent %q, want %q", i+1, r.Parent, want)
 			}
 			if r.Cluster != prev.Cluster {
@@ -358,6 +359,7 @@ func VerifyChain(bootstrap api.SignerSet, chain []api.SignedRecord, gen api.Gene
 			}
 		}
 		prev = r
+		prevBody = sr.Body
 	}
 	if gen != nil {
 		cur, err := gen.Load()

@@ -124,7 +124,7 @@ A group needs `1 <= t <= children`. The root node is `r`, its children are `r.0`
 | `awskms:ARN` | KMS Encrypt with the cluster, key and slot as encryption context | `kms:Decrypt` | yes |
 | `gcpkms:NAME` | Cloud KMS Encrypt with the slot AAD | the decrypter role | if listed in `unlockOrder` |
 | `azurekv:ID` | Managed HSM A256GCM, or Key Vault RSA-OAEP-256 | Key Vault or Managed HSM permissions | if listed in `unlockOrder` |
-| `age:RECIPIENT` | age, to a native, post-quantum or plugin recipient | an admin's identity, on the admin's machine | no |
+| `age:RECIPIENT` | age, to an `age1pq1` post-quantum or a plugin recipient. New slots refuse X25519 recipients | an admin's identity, on the admin's machine | no |
 | `password:NAME` | Argon2id and AES-256-GCM | the passphrase, typed by an admin | no |
 
 Every slot binds its ciphertext to the cluster name, the key ID and the slot ID, so a wrapped share copied into another slot, key or cluster does not open. The master that handles a proposal does the wrapping. A tpm wrap needs only the public keys in the record, so any master can wrap for any node.

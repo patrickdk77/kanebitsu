@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -77,15 +78,19 @@ func requireNodeAgent(t *testing.T) (binaries, string, string, []string) {
 		}
 	}
 	node := filepath.Join(dir, "kanebitsu-node")
-	if _, err := os.Stat(node); err != nil {
+	if _, err := os.Stat(node); err != nil { //nolint:gosec // a binary in the directory KANEBITSU_E2E_BIN names
 		out, err := os.MkdirTemp("", "kbna-bin")
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { os.RemoveAll(out) })
+		t.Cleanup(func() {
+			if rerr := os.RemoveAll(out); rerr != nil {
+				t.Error(rerr)
+			}
+		})
 		root, _ := filepath.Abs("..")
 		node = filepath.Join(out, "kanebitsu-node")
-		cmd := exec.Command("go", "build", "-trimpath", "-buildmode=pie", "-ldflags", "-s -w", "-o", node, "./nodeagent/cmd/kanebitsu-node")
+		cmd := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-buildmode=pie", "-ldflags", "-s -w", "-o", node, "./nodeagent/cmd/kanebitsu-node") //nolint:gosec // the e2e harness builds the node agent under test
 		cmd.Dir = root
 		if o, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("go build kanebitsu-node: %v\n%s", err, o)
@@ -93,7 +98,7 @@ func requireNodeAgent(t *testing.T) (binaries, string, string, []string) {
 	}
 	rbac := ""
 	for _, p := range []string{filepath.Join("..", "deploy", "nodeagent", "rbac.yaml"), filepath.Join(dir, "rbac.yaml")} {
-		if _, err := os.Stat(p); err == nil {
+		if _, err := os.Stat(p); err == nil { //nolint:gosec // rbac.yaml in the source tree or in KANEBITSU_E2E_BIN
 			rbac, _ = filepath.Abs(p)
 			break
 		}
@@ -127,13 +132,18 @@ func requireNodeAgent(t *testing.T) (binaries, string, string, []string) {
 func (h *harness) startEnv(name string, env []string, args ...string) *proc {
 	h.t.Helper()
 	h.runs[name]++
-	logPath := h.path(fmt.Sprintf("logs/%s-%d.log", name, h.runs[name]))
-	f, err := os.Create(logPath)
+	logName := fmt.Sprintf("logs/%s-%d.log", name, h.runs[name])
+	logPath := h.path(logName)
+	f, err := createIn(h.dir, logName)
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	defer f.Close()
-	cmd := exec.Command(args[0], args[1:]...)
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			h.t.Error(cerr)
+		}
+	}()
+	cmd := exec.CommandContext(context.Background(), args[0], args[1:]...) //nolint:gosec // the e2e harness runs etcd, kube-apiserver and the node agents
 	cmd.Env = env
 	cmd.Dir = h.dir
 	cmd.Stdout = f
@@ -147,7 +157,7 @@ func (h *harness) startEnv(name string, env []string, args ...string) *proc {
 		p.err = cmd.Wait()
 		close(p.done)
 	}()
-	h.t.Cleanup(func() { p.stop(h.t) })
+	h.t.Cleanup(func() { p.checkStop(h.t) })
 	return p
 }
 
@@ -196,7 +206,9 @@ func (h *harness) mustCreate(path string, obj map[string]any) map[string]any {
 		h.t.Fatalf("POST %s: %d %s %v", path, code, body, err)
 	}
 	var out map[string]any
-	json.Unmarshal(body, &out)
+	if err = json.Unmarshal(body, &out); err != nil {
+		h.t.Fatalf("POST %s: %v", path, err)
+	}
 	return out
 }
 
@@ -278,7 +290,7 @@ func (h *harness) apiRaw(method, path, token, contentType string, body []byte) (
 	if body != nil {
 		r = bytes.NewReader(body)
 	}
-	req, err := http.NewRequest(method, h.apiURL+path, r)
+	req, err := http.NewRequestWithContext(h.t.Context(), method, h.apiURL+path, r)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -290,9 +302,8 @@ func (h *harness) apiRaw(method, path, token, contentType string, body []byte) (
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, b, err
+	return resp.StatusCode, b, errors.Join(err, resp.Body.Close())
 }
 
 type manifestObject struct {
@@ -323,7 +334,7 @@ var manifestCollections = map[string]struct {
 // and the apiserver refuses one whose own namespace differs.
 func (h *harness) applyManifest(path, ns string) []manifestObject {
 	h.t.Helper()
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -490,8 +501,7 @@ func (h *harness) startAgent(a *nodeAgent) {
 }
 
 func (h *harness) stopAgent(a *nodeAgent) error {
-	a.conn.Close()
-	return a.proc.stop(h.t)
+	return errors.Join(a.conn.Close(), a.proc.stop(h.t))
 }
 
 type peerEntry struct {
@@ -531,7 +541,7 @@ func (h *harness) peerClient(certFile, keyFile string) *http.Client {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	cfg.InsecureSkipVerify = true
+	cfg.InsecureSkipVerify = true //nolint:gosec // the test observer dials agents by IP, which their peer certificates do not name
 	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: cfg}}
 }
 
@@ -539,26 +549,36 @@ func (h *harness) peerClient(certFile, keyFile string) *http.Client {
 // certificate, as another node would.
 func (h *harness) snapshot(a *nodeAgent) (peerSnapshot, error) {
 	var s peerSnapshot
-	resp, err := a.tlsClient.Get("https://" + net.JoinHostPort(a.ip, strconv.Itoa(a.port)) + "/v1/snapshot")
+	req, err := http.NewRequestWithContext(h.t.Context(), http.MethodGet, "https://"+net.JoinHostPort(a.ip, strconv.Itoa(a.port))+"/v1/snapshot", nil)
 	if err != nil {
 		return s, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return s, fmt.Errorf("snapshot: %s", resp.Status)
+	resp, err := a.tlsClient.Do(req)
+	if err != nil {
+		return s, err
 	}
-	return s, json.NewDecoder(resp.Body).Decode(&s)
+	if resp.StatusCode != 200 {
+		return s, errors.Join(fmt.Errorf("snapshot: %s", resp.Status), resp.Body.Close())
+	}
+	return s, errors.Join(json.NewDecoder(resp.Body).Decode(&s), resp.Body.Close())
 }
 
 func (h *harness) postUpdate(a *nodeAgent, u any) {
 	h.t.Helper()
 	b, _ := json.Marshal(u)
-	resp, err := a.tlsClient.Post("https://"+net.JoinHostPort(a.ip, strconv.Itoa(a.port))+"/v1/update", "application/json", strings.NewReader(string(b)))
+	req, err := http.NewRequestWithContext(h.t.Context(), http.MethodPost, "https://"+net.JoinHostPort(a.ip, strconv.Itoa(a.port))+"/v1/update", strings.NewReader(string(b)))
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.tlsClient.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	if err = errors.Join(err, resp.Body.Close()); err != nil {
+		h.t.Fatal(err)
+	}
 	if resp.StatusCode/100 != 2 {
 		h.t.Fatalf("peer update: %s", resp.Status)
 	}
@@ -641,7 +661,7 @@ func (h *harness) open(p *testPod, file string) string {
 	}
 	ch := make(chan res, 1)
 	go func() {
-		b, err := os.ReadFile(filepath.Join(p.target, file))
+		b, err := readIn(p.target, file)
 		ch <- res{b, err}
 	}()
 	select {
@@ -663,7 +683,6 @@ func mountsUnder(dir string) []string {
 	if err != nil {
 		return []string{"mountinfo: " + err.Error()}
 	}
-	defer f.Close()
 	var out []string
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
@@ -674,6 +693,9 @@ func mountsUnder(dir string) []string {
 				out = append(out, mp)
 			}
 		}
+	}
+	if err = f.Close(); err != nil {
+		out = append(out, "mountinfo: "+err.Error())
 	}
 	return out
 }
@@ -695,15 +717,19 @@ func unescapeOctal(s string) string {
 
 // releaseMounts detaches whatever a failed run left under dir, deepest
 // first, so the temp dir can be removed.
-func releaseMounts(dir string) {
+func releaseMounts(dir string) error {
 	m := mountsUnder(dir)
+	var errs []error
 	for i := len(m) - 1; i >= 0; i-- {
-		syscall.Unmount(m[i], syscall.MNT_DETACH)
+		if err := syscall.Unmount(m[i], syscall.MNT_DETACH); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
+			errs = append(errs, fmt.Errorf("unmount %s: %w", m[i], err))
+		}
 	}
+	return errors.Join(errs...)
 }
 
 func logLines(path, needle string) []string {
-	b, _ := os.ReadFile(path)
+	b, _ := readIn(filepath.Dir(path), filepath.Base(path))
 	var out []string
 	for _, l := range strings.Split(string(b), "\n") {
 		if strings.Contains(l, needle) {

@@ -127,12 +127,20 @@ func openSimTPM(t *testing.T, node string) *tpm.TPM {
 	if err != nil {
 		t.Skipf("TPM simulator unavailable: %v", err)
 	}
-	t.Cleanup(func() { sim.Close() })
+	t.Cleanup(func() {
+		if cerr := sim.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
 	tp, err := tpm.OpenTransport(tpm.Config{StateDir: t.TempDir(), Node: node}, transport.FromReadWriter(sim))
 	if err != nil {
 		t.Fatalf("open simulated TPM: %v", err)
 	}
-	t.Cleanup(func() { tp.Close() })
+	t.Cleanup(func() {
+		if cerr := tp.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
 	return tp
 }
 
@@ -151,7 +159,7 @@ type relaySetup struct {
 func newRelaySetup(t *testing.T, approve func(s *relaySetup, keyID string, operator []string, requestHash string) []api.SealedInput) *relaySetup {
 	t.Helper()
 	tp := openSimTPM(t, "m1")
-	id, err := age.GenerateX25519Identity()
+	id, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +206,7 @@ func (s *relaySetup) ageSlot(t *testing.T) string {
 // way the CLI does it, without trusting the webhook or the plugin.
 func (s *relaySetup) record() (*api.Record, error) {
 	rec := httptest.NewRecorder()
-	s.rp.p.AdminHandler(true).ServeHTTP(rec, httptest.NewRequest("GET", api.AdminPathChain, nil))
+	s.rp.p.AdminHandler(true).ServeHTTP(rec, httptest.NewRequestWithContext(s.rp.t.Context(), "GET", api.AdminPathChain, nil))
 	var cr api.ChainResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &cr); err != nil {
 		return nil, err
@@ -333,18 +341,18 @@ func TestRelayRefusesInputsBoundElsewhere(t *testing.T) {
 	var mu sync.Mutex
 	var problems []error
 	s := newRelaySetup(t, func(s *relaySetup, keyID string, operator []string, hash string) []api.SealedInput {
-		rec, err := s.record()
+		rec, recErr := s.record()
 		var slot *api.SlotEntry
 		var secret []byte
-		if err == nil && len(operator) != 1 {
-			err = errors.New("request names operator slots " + strings.Join(operator, ","))
+		if recErr == nil && len(operator) != 1 {
+			recErr = errors.New("request names operator slots " + strings.Join(operator, ","))
 		}
-		if err == nil {
-			slot, secret, err = s.adminSecret(rec, keyID, operator[0])
+		if recErr == nil {
+			slot, secret, recErr = s.adminSecret(rec, keyID, operator[0])
 		}
-		if err != nil {
+		if recErr != nil {
 			mu.Lock()
-			problems = append(problems, err)
+			problems = append(problems, recErr)
 			mu.Unlock()
 			return nil
 		}
@@ -361,10 +369,10 @@ func TestRelayRefusesInputsBoundElsewhere(t *testing.T) {
 			{otherNode, keyID, "relay-v1/" + slot.ID + "/" + hash},
 			{me, keyID, slot.ID},
 		} {
-			b, err := seal(rec, c.node, c.key, c.slotID, secret)
-			if err != nil {
+			b, sealErr := seal(rec, c.node, c.key, c.slotID, secret)
+			if sealErr != nil {
 				mu.Lock()
-				problems = append(problems, err)
+				problems = append(problems, sealErr)
 				mu.Unlock()
 				return nil
 			}
@@ -435,7 +443,7 @@ func TestUnlockRegistryUsesTheLeafCache(t *testing.T) {
 	ops := map[string]*api.OperatorInput{"password-ops": {Passphrase: []byte("pw")}}
 
 	cache := &kmsplugin.LeafCache{}
-	if _, err := a.Unlock(ctx, []string{api.SlotTypeAWSKMS}, "c1", entry, nil, cache); err == nil {
+	if _, err = a.Unlock(ctx, []string{api.SlotTypeAWSKMS}, "c1", entry, nil, cache); err == nil {
 		t.Fatal("opened without the password")
 	} else if !strings.Contains(err.Error(), "password slots are not tried in this pass") || strings.Contains(err.Error(), "no backend") {
 		t.Fatalf("a type left out of the pass: %v", err)
@@ -461,7 +469,7 @@ func TestUnlockRegistryUsesTheLeafCache(t *testing.T) {
 	}
 
 	cache.Wipe()
-	if _, err := a.Unlock(ctx, []string{api.SlotTypePassword}, "c1", entry, ops, cache); err == nil {
+	if _, err = a.Unlock(ctx, []string{api.SlotTypePassword}, "c1", entry, ops, cache); err == nil {
 		t.Fatal("a wiped cache still answered for awskms")
 	} else if !strings.Contains(err.Error(), "awskms slots are not tried in this pass") {
 		t.Fatalf("a type left out of the pass after a cache miss: %v", err)

@@ -64,7 +64,9 @@ var built struct {
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if built.dir != "" {
-		os.RemoveAll(built.dir)
+		if err := os.RemoveAll(built.dir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
 	}
 	os.Exit(code)
 }
@@ -94,11 +96,11 @@ func requireBinaries(t *testing.T) binaries {
 			built.err = err
 			return
 		}
-		cmd := exec.Command("go", "build", "-trimpath", "-buildmode=pie", "-ldflags", "-s -w",
+		cmd := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-buildmode=pie", "-ldflags", "-s -w", //nolint:gosec // the e2e harness builds the binaries under test
 			"-o", built.dir+string(filepath.Separator), "./kmsplugin/cmd/kanebitsu-kms", "./cli/cmd/kanebitsu")
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
-			built.err = fmt.Errorf("go build: %v\n%s", err, out)
+			built.err = fmt.Errorf("go build: %w\n%s", err, out)
 		}
 	})
 	if built.err != nil {
@@ -107,10 +109,32 @@ func requireBinaries(t *testing.T) binaries {
 	b.kms = filepath.Join(built.dir, "kanebitsu-kms")
 	b.cli = filepath.Join(built.dir, "kanebitsu")
 	for name, p := range map[string]string{"etcd": b.etcd, "kube-apiserver": b.apiserver} {
-		out, _ := exec.Command(p, "--version").CombinedOutput()
+		out, _ := exec.CommandContext(t.Context(), p, "--version").CombinedOutput() //nolint:gosec // the e2e harness logs the etcd and kube-apiserver versions
 		t.Logf("%s: %s", name, strings.Join(strings.Fields(firstLine(string(out))), " "))
 	}
 	return b
+}
+
+func readIn(dir, name string) (b []byte, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return root.ReadFile(name)
+}
+
+func createIn(dir, name string) (f *os.File, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return root.Create(name)
 }
 
 func firstLine(s string) string {
@@ -140,15 +164,32 @@ func (p *proc) stop(t *testing.T) error {
 	if p.exited() {
 		return p.err
 	}
-	syscall.Kill(-p.cmd.Process.Pid, syscall.SIGTERM)
+	if kerr := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGTERM); kerr != nil {
+		t.Fatal(kerr)
+	}
 	select {
 	case <-p.done:
 	case <-time.After(30 * time.Second):
-		syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+		if kerr := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL); kerr != nil {
+			t.Fatal(kerr)
+		}
 		<-p.done
 		t.Errorf("%s did not stop within 30s of SIGTERM", p.name)
 	}
 	return p.err
+}
+
+func (p *proc) checkStop(t *testing.T) {
+	err := p.stop(t)
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGTERM {
+			return
+		}
+	}
+	if err != nil {
+		t.Errorf("%s exited with %v; log tail:\n%s", p.name, err, p.tail(20))
+	}
 }
 
 func (p *proc) tail(n int) string {
@@ -184,7 +225,7 @@ type harness struct {
 	adminSock string
 	kmsYAML   string
 	cliYAML   string
-	ageX25519 struct{ identity, recipient string }
+	ageFirst  struct{ identity, recipient string }
 	agePQ     struct{ identity, recipient string }
 
 	etcd, kms, api *proc
@@ -205,7 +246,9 @@ func newHarness(t *testing.T) *harness {
 			t.Logf("logs and state kept in %s", dir)
 			return
 		}
-		os.RemoveAll(dir)
+		if ferr := os.RemoveAll(dir); ferr != nil {
+			t.Error(ferr)
+		}
 	})
 	h := &harness{t: t, b: b, dir: dir, runs: map[string]int{}}
 	for _, d := range []string{"logs", "pki", "state", "run", "home/.config", "etcd"} {
@@ -269,10 +312,11 @@ func mustJSON(t *testing.T, v any) []byte {
 
 func freePorts(t *testing.T, n int) []int {
 	t.Helper()
-	var out []int
-	var lns []net.Listener
+	out := make([]int, 0, n)
+	lns := make([]net.Listener, 0, n)
+	var lc net.ListenConfig
 	for range n {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -280,7 +324,9 @@ func freePorts(t *testing.T, n int) []int {
 		out = append(out, ln.Addr().(*net.TCPAddr).Port)
 	}
 	for _, ln := range lns {
-		ln.Close()
+		if cerr := ln.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
 	}
 	return out
 }
@@ -399,12 +445,12 @@ func (ca *ecdsaCA) issue(t *testing.T, cn string, server, client bool) (certPEM,
 
 func (h *harness) writeAge() {
 	t := h.t
-	x, err := age.GenerateX25519Identity()
+	first, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.ageX25519.identity = h.writeFile("age-x25519.txt", []byte(x.String()+"\n"), 0o600)
-	h.ageX25519.recipient = x.Recipient().String()
+	h.ageFirst.identity = h.writeFile("age-first.txt", []byte(first.String()+"\n"), 0o600)
+	h.ageFirst.recipient = first.Recipient().String()
 	pq, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -524,13 +570,18 @@ current-context: e2e
 func (h *harness) start(name string, args ...string) *proc {
 	h.t.Helper()
 	h.runs[name]++
-	logPath := h.path(fmt.Sprintf("logs/%s-%d.log", name, h.runs[name]))
-	f, err := os.Create(logPath)
+	logName := fmt.Sprintf("logs/%s-%d.log", name, h.runs[name])
+	logPath := h.path(logName)
+	f, err := createIn(h.dir, logName)
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	defer f.Close()
-	cmd := exec.Command(args[0], args[1:]...)
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			h.t.Error(cerr)
+		}
+	}()
+	cmd := exec.CommandContext(context.Background(), args[0], args[1:]...) //nolint:gosec // the e2e harness runs etcd, kube-apiserver and the plugins
 	cmd.Env = h.env
 	cmd.Dir = h.dir
 	cmd.Stdout = f
@@ -544,7 +595,7 @@ func (h *harness) start(name string, args ...string) *proc {
 		p.err = cmd.Wait()
 		close(p.done)
 	}()
-	h.t.Cleanup(func() { p.stop(h.t) })
+	h.t.Cleanup(func() { p.checkStop(h.t) })
 	return p
 }
 
@@ -588,11 +639,19 @@ func (h *harness) startEtcd() {
 		"--quota-backend-bytes", "536870912",
 	)
 	h.eventually("etcd health", time.Minute, func() error {
-		resp, err := h.etcdClient.Get(h.etcdURL + "/health")
+		req, err := http.NewRequestWithContext(h.t.Context(), http.MethodGet, h.etcdURL+"/health", nil)
 		if err != nil {
 			return err
 		}
-		defer resp.Body.Close()
+		resp, err := h.etcdClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if cerr := resp.Body.Close(); cerr != nil {
+				h.t.Error(cerr)
+			}
+		}()
 		b, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode != 200 || !bytes.Contains(b, []byte(`"health":"true"`)) {
 			return fmt.Errorf("%s %s", resp.Status, b)
@@ -692,7 +751,7 @@ func (h *harness) apiDo(method, path string, body any) (int, []byte, error) {
 		}
 		r = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, h.apiURL+path, r)
+	req, err := http.NewRequestWithContext(h.t.Context(), method, h.apiURL+path, r)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -704,9 +763,8 @@ func (h *harness) apiDo(method, path string, body any) (int, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, b, err
+	return resp.StatusCode, b, errors.Join(err, resp.Body.Close())
 }
 
 // kmsHealth is the apiserver's view of the KMS v2 provider. With only KMS
@@ -789,12 +847,19 @@ func (h *harness) secretValue(ns, name string) (string, error) {
 
 func (h *harness) etcdCall(op string, req map[string]string) ([]byte, error) {
 	b, _ := json.Marshal(req)
-	resp, err := h.etcdClient.Post(h.etcdURL+"/v3/kv/"+op, "application/json", bytes.NewReader(b))
+	hreq, err := http.NewRequestWithContext(h.t.Context(), http.MethodPost, h.etcdURL+"/v3/kv/"+op, bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	out, _ := io.ReadAll(resp.Body)
+	hreq.Header.Set("Content-Type", "application/json")
+	resp, err := h.etcdClient.Do(hreq)
+	if err != nil {
+		return nil, err
+	}
+	out, err := io.ReadAll(resp.Body)
+	if err = errors.Join(err, resp.Body.Close()); err != nil {
+		return nil, err
+	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("etcd %s: %s %s", op, resp.Status, out)
 	}
@@ -832,13 +897,6 @@ func (h *harness) etcdGet(key string) []byte {
 		h.t.Fatalf("etcd %s: %d values", key, len(kvs))
 	}
 	return kvs[0].Value
-}
-
-func (h *harness) etcdPrefix(prefix string) []etcdKV {
-	h.t.Helper()
-	end := []byte(prefix)
-	end[len(end)-1]++
-	return h.etcdRange([]byte(prefix), end)
 }
 
 func (h *harness) etcdPut(key string, value []byte) {
@@ -896,12 +954,18 @@ func (h *harness) adminHTTP() *http.Client {
 
 func (h *harness) statusErr() (api.Status, error) {
 	var st api.Status
-	resp, err := h.adminHTTP().Get("http://localhost" + api.AdminPathStatus)
+	req, err := http.NewRequestWithContext(h.t.Context(), http.MethodGet, "http://localhost"+api.AdminPathStatus, nil)
 	if err != nil {
 		return st, err
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	resp, err := h.adminHTTP().Do(req)
+	if err != nil {
+		return st, err
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err = errors.Join(err, resp.Body.Close()); err != nil {
+		return st, err
+	}
 	if resp.StatusCode != 200 {
 		return st, fmt.Errorf("status: %s %s", resp.Status, b)
 	}
@@ -947,7 +1011,7 @@ func (h *harness) cli(stdin string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	full := append([]string{"--config", h.cliYAML}, args...)
-	cmd := exec.CommandContext(ctx, h.b.cli, full...)
+	cmd := exec.CommandContext(ctx, h.b.cli, full...) //nolint:gosec // the e2e harness runs the CLI under test
 	cmd.Env = h.env
 	cmd.Dir = h.dir
 	cmd.Stdin = strings.NewReader(stdin)

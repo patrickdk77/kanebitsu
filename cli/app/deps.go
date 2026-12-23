@@ -61,6 +61,7 @@ type Deps struct {
 	Now              func() time.Time
 	Stdout           io.Writer
 	Stderr           io.Writer
+	Version          string
 }
 
 func (d *Deps) fill() {

@@ -310,13 +310,12 @@ func TestClientAuthAll(t *testing.T) {
 		{"intruder challenge", intruder, http.MethodPost, api.WebhookPathChallenge, http.StatusForbidden},
 		{"intruder pending", intruder, http.MethodGet, api.WebhookPathPending, http.StatusForbidden},
 	} {
-		req, _ := http.NewRequest(c.method, e.ts.URL+c.path, strings.NewReader("{}"))
-		resp, err := c.c.Do(req)
+		resp, err := doRequest(t, c.c, c.method, e.ts.URL+c.path, "", strings.NewReader("{}"))
 		if err != nil {
 			t.Errorf("%s: %v", c.name, err)
 			continue
 		}
-		resp.Body.Close()
+		closeBody(t, resp)
 		if resp.StatusCode != c.want {
 			t.Errorf("%s: got %d, want %d", c.name, resp.StatusCode, c.want)
 		}
@@ -330,12 +329,12 @@ func TestClientAuthAll(t *testing.T) {
 	anon := clientFor(t, serverCA, "", "")
 	for _, path := range []string{"/adv", api.WebhookPathKEM, api.WebhookPathChallenge, api.WebhookPathPending} {
 		for name, c := range map[string]*http.Client{"anon": anon, "ecdsa": ecdsaClient} {
-			req, _ := http.NewRequest(http.MethodGet, e.ts.URL+path, nil)
+			method := http.MethodGet
 			if path == api.WebhookPathChallenge {
-				req.Method = http.MethodPost
+				method = http.MethodPost
 			}
-			if resp, err := c.Do(req); err == nil {
-				resp.Body.Close()
+			if resp, err := doRequest(t, c, method, e.ts.URL+path, "", nil); err == nil {
+				closeBody(t, resp)
 				t.Errorf("%s %s: got %d, want a failed handshake", name, path, resp.StatusCode)
 			}
 		}

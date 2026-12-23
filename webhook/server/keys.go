@@ -71,10 +71,17 @@ func LoadKeyDir(dir string) (*KeyStore, []string, error) {
 	return ks, created, nil
 }
 
-func loadTangKeys(dir string, names []string) (*KeyStore, error) {
+func loadTangKeys(dir string, names []string) (_ *KeyStore, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
 	ks := &KeyStore{signByThp: map[string]*tangKey{}, exchByThp: map[string]*tangKey{}, kemByThp: map[string]*kemKey{}}
 	for _, name := range names {
-		b, err := os.ReadFile(filepath.Join(dir, name))
+		b, err := root.ReadFile(name)
 		if err != nil {
 			return nil, err
 		}
@@ -139,28 +146,28 @@ func prepareKeyDir(dir string) ([]string, error) {
 	var algs []string
 	if len(jwks) == 0 {
 		algs = []string{tang.AlgSign, tang.AlgExchange}
-	} else if _, err := loadTangKeys(dir, jwks); err != nil {
+	} else if _, err = loadTangKeys(dir, jwks); err != nil {
 		return nil, err
 	}
 	var set []keyFile
 	for _, alg := range algs {
-		f, err := newTangKey(alg)
-		if err != nil {
-			return nil, err
+		f, terr := newTangKey(alg)
+		if terr != nil {
+			return nil, terr
 		}
 		set = append(set, f)
 	}
 	if !slices.ContainsFunc(kems, func(n string) bool { return !strings.HasPrefix(n, ".") }) {
-		f, err := newKEMKey()
-		if err != nil {
-			return nil, err
+		f, kerr := newKEMKey()
+		if kerr != nil {
+			return nil, kerr
 		}
 		set = append(set, f)
 	}
 	if len(set) == 0 {
 		return created, nil
 	}
-	if err := stageKeys(dir, set); err != nil {
+	if err = stageKeys(dir, set); err != nil {
 		return nil, err
 	}
 	moved, err := finishStage(dir)
@@ -229,7 +236,7 @@ func finishStage(dir string) ([]string, error) {
 }
 
 func syncDir(dir string) error {
-	d, err := os.Open(dir)
+	d, err := os.Open(filepath.Clean(dir))
 	if err != nil {
 		return err
 	}
@@ -240,19 +247,26 @@ func syncDir(dir string) error {
 	return err
 }
 
-func (ks *KeyStore) loadKEM(dir string) error {
+func (ks *KeyStore) loadKEM(dir string) (err error) {
 	names, err := keyFiles(dir, kemSuffix)
 	if err != nil {
 		return err
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
 	for _, name := range names {
-		b, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			return err
+		b, ferr := root.ReadFile(name)
+		if ferr != nil {
+			return ferr
 		}
-		dk, err := tang.ParseKEMPrivate(b)
-		if err != nil {
-			return fmt.Errorf("key file %s: %w", name, err)
+		dk, ferr := tang.ParseKEMPrivate(b)
+		if ferr != nil {
+			return fmt.Errorf("key file %s: %w", name, ferr)
 		}
 		k := &kemKey{file: name, thp: tang.KEMThumbprint(dk.EncapsulationKey()), dk: dk, hidden: strings.HasPrefix(name, ".")}
 		ks.kemByThp[k.thp] = k
@@ -310,26 +324,23 @@ func newKEMKey() (keyFile, error) {
 	return keyFile{name: tang.KEMThumbprint(dk.EncapsulationKey()) + kemSuffix, data: b}, nil
 }
 
-func writeNewKey(dir, alg string) (string, error) {
-	f, err := newTangKey(alg)
-	if err != nil {
-		return "", err
-	}
-	return f.name, writeKeyFile(dir, f.name, f.data)
-}
-
-func writeKeyFile(dir, name string, b []byte) error {
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+func writeKeyFile(dir, name string, b []byte) (err error) {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if _, err = f.Write(b); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err = f.Sync(); err != nil {
+		return errors.Join(err, f.Close())
 	}
 	return f.Close()
 }

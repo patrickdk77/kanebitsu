@@ -61,7 +61,7 @@ func (s *fileGenerationStore) Store(gen uint64) error {
 	return writeFileSync(s.path, []byte(strconv.FormatUint(gen, 10)+"\n"))
 }
 
-func writeFileSync(path string, data []byte) error {
+func writeFileSync(path string, data []byte) (err error) {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
 	if err != nil {
@@ -69,32 +69,38 @@ func writeFileSync(path string, data []byte) error {
 	}
 	tmp := f.Name()
 	ok := false
+	closed := false
 	defer func() {
 		if !ok {
-			f.Close()
-			os.Remove(tmp)
+			if !closed {
+				err = errors.Join(err, f.Close())
+			}
+			err = errors.Join(err, os.Remove(tmp))
 		}
 	}()
-	if err := f.Chmod(0o600); err != nil {
+	if err = f.Chmod(0o600); err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
+	if _, err = f.Write(data); err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err = f.Sync(); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
+	closed = true
+	if err = f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err = os.Rename(tmp, path); err != nil {
 		return err
 	}
 	ok = true
-	d, err := os.Open(dir)
+	d, err := os.Open(filepath.Clean(dir))
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() {
+		err = errors.Join(err, d.Close())
+	}()
 	return d.Sync()
 }

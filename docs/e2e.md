@@ -7,7 +7,7 @@ The `e2e` module tests etcd encryption against real components. etcd and kube-ap
 `TestKeyringLifecycle` takes one cluster through a full key rotation.
 
 1. It starts etcd with TLS client authentication, then the plugin with its sockets in the temp directory. The plugin runs as you, with `kmsAllowUIDs` set to your UID and no TPM.
-2. `kanebitsu init` writes record 1, signed with an ssh key the test generates. The first key opens with a password or an X25519 age identity. A wrong passphrase leaves it locked and the right one opens it. `kanebitsu status` also runs once over the plugin's mTLS listener with ML-DSA certificates.
+2. `kanebitsu init` writes record 1, signed with an ssh key the test generates. The first key opens with a password or a post-quantum age identity. A wrong passphrase leaves it locked and the right one opens it. `kanebitsu status` also runs once over the plugin's mTLS listener with ML-DSA certificates.
 3. kube-apiserver starts with an EncryptionConfiguration whose `kanebitsu` KMS v2 provider points at the plugin's socket. The test creates five Secrets in two namespaces and reads each one straight from etcd. It checks the `k8s:enc:kms:v2:kanebitsu:` prefix, the key ID inside the EncryptedObject, and that the plaintext is not there. `kanebitsu scan-etcd` has to agree.
 4. The plugin restarts and comes back locked. The apiserver's `/healthz/kms-providers` turns unhealthy, and `kanebitsu unlock` with the password brings it back.
 5. `key stage` makes a second key under a password and a post-quantum `age1pq1` recipient. `key activate` refuses it while it is locked. The age identity opens it, and then `key activate` goes through. Once a new write lands under the new key, `kanebitsu rewrite` re-encrypts every Secret and `scan-etcd --want` confirms it.
@@ -84,7 +84,7 @@ The plugin opens its TPM by path, writes a command and reads the whole response 
 
 ### What it checks
 
-1. alice writes record 1 with `init --out` and the policy `1 of [tpm:m1, age:<X25519 recipient>]`. A push of that file with one signature is refused. bob adds his signature with `record sign` and carol runs `record push`. Every later record goes through the same three commands, and after each push the test waits until both masters hold the same chain. m1's TPM opens key 1.
+1. alice writes record 1 with `init --out` and the policy `1 of [tpm:m1, age:<age1pq1 recipient>]`. A push of that file with one signature is refused. bob adds his signature with `record sign` and carol runs `record push`. Every later record goes through the same three commands, and after each push the test waits until both masters hold the same chain. m1's TPM opens key 1.
 2. `node add m2` fetches m2's node info from its plugin. A `slot add` of `tpm:m2`, pushed to m1, reaches m2 through m1's forward, and m2's TPM opens key 1.
 3. Both apiservers start. Secrets written through one read back through the other, and etcd holds them under key 1.
 4. `key stage` makes key 2 under `2 of [tang:<webhook URL>/?thp=...&kem=...&attest=tpm, age:<age1pq1 recipient>]`, with both thumbprints from `webhook thumbprint`. Each master sends one attested request that names the age slot as an operator slot.

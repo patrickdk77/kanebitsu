@@ -1,0 +1,215 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.27"
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - api
+          - pqtls
+          - keyring
+          - slots/tpm
+          - slots/soft
+          - webhook
+          - kmsplugin
+          - cli
+          - nodeagent
+          - nodeagent/source
+          - e2e
+        include:
+          - module: test/vm/swinit
+            gowork: "off"
+    runs-on: ubuntu-slim
+    env:
+      GOWORK: ${{ matrix.gowork }}
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - env:
+          MODULE: ${{ matrix.module }}
+        run: go -C "$MODULE" vet ./...
+      - env:
+          MODULE: ${{ matrix.module }}
+        run: go -C "$MODULE" test -count=1 ./...
+
+  race:
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - api
+          - pqtls
+          - keyring
+          - slots/tpm
+          - slots/soft
+          - webhook
+          - kmsplugin
+          - cli
+          - nodeagent
+          - nodeagent/source
+          - e2e
+        include:
+          - module: test/vm/swinit
+            gowork: "off"
+          # ubuntu-slim jobs are killed at 15 minutes (GitHub docs); a cold race run took 8m08s to 9m22s for cli, 9m11s to 9m15s for nodeagent and 8m45s to 9m27s for nodeagent/source on one local CPU
+          - module: cli
+            runner: ubuntu-latest
+          - module: nodeagent
+            runner: ubuntu-latest
+          - module: nodeagent/source
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner || 'ubuntu-slim' }}
+    env:
+      GOWORK: ${{ matrix.gowork }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - run: command -v gcc >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev)
+      - run: test -f /usr/include/openssl/evp.h || (sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev)
+      - env:
+          CGO_ENABLED: "1"
+          MODULE: ${{ matrix.module }}
+        run: go -C "$MODULE" test -race -count=1 ./...
+
+  lint:
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - api
+          - pqtls
+          - keyring
+          - slots/tpm
+          - slots/soft
+          - webhook
+          - kmsplugin
+          - cli
+          - nodeagent
+          - nodeagent/source
+          - e2e
+        include:
+          - module: test/vm/swinit
+            gowork: "off"
+    runs-on: ubuntu-slim
+    env:
+      GOWORK: ${{ matrix.gowork }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: ${{ matrix.module }}
+
+  vulncheck:
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - api
+          - pqtls
+          - keyring
+          - slots/tpm
+          - slots/soft
+          - webhook
+          - kmsplugin
+          - cli
+          - nodeagent
+          - nodeagent/source
+          - e2e
+        include:
+          - module: test/vm/swinit
+            gowork: "off"
+    runs-on: ubuntu-slim
+    env:
+      GOWORK: ${{ matrix.gowork }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - working-directory: ${{ matrix.module }}
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - amd64
+          - arm64
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - env:
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          suffix="${GITHUB_REF_NAME}_${GOOS}_${GOARCH}"
+          for pkg in kmsplugin/cmd/kanebitsu-kms cli/cmd/kanebitsu webhook/cmd/kanebitsu-webhook nodeagent/cmd/kanebitsu-node; do
+            go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o "dist/${pkg##*/}_${suffix}" "./$pkg"
+          done
+
+  e2e:
+    # ubuntu-slim jobs are killed at 15 minutes (GitHub docs); a cold e2e run took 10m47s on one local CPU
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - run: command -v gcc >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev)
+      - run: test -f /usr/include/openssl/evp.h || (sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev)
+      - run: |
+          BIN="$RUNNER_TEMP/kanebitsu-e2e-bin"
+          mkdir -p "$BIN/dl" && cd "$BIN/dl"
+          curl -fsSLO https://github.com/etcd-io/etcd/releases/download/v3.7.5/etcd-v3.7.5-linux-amd64.tar.gz
+          curl -fsSLO https://github.com/etcd-io/etcd/releases/download/v3.7.5/SHA256SUMS
+          grep ' etcd-v3.7.5-linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
+          curl -fsSLO https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kube-apiserver
+          curl -fsSLO https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kube-apiserver.sha256
+          echo "$(cat kube-apiserver.sha256)  kube-apiserver" | sha256sum -c -
+          tar -xzf etcd-v3.7.5-linux-amd64.tar.gz
+          install -m 0755 etcd-v3.7.5-linux-amd64/etcd kube-apiserver "$BIN/"
+          echo "KANEBITSU_E2E_BIN=$BIN" >>"$GITHUB_ENV"
+      - env:
+          CGO_ENABLED: "1"
+        run: go -C e2e test -count=1 -timeout 20m ./...

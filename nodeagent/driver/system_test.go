@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -74,6 +75,9 @@ func (f *fakeMountCalls) MountSetattr(dirfd int, path string, flags uint, attr *
 }
 
 func (f *fakeMountCalls) MoveMount(fromDirfd int, fromPath string, toDirfd int, toPath string, flags int) error {
+	if flags < 0 {
+		return fmt.Errorf("move_mount flags %#x are negative", flags)
+	}
 	f.calls = append(f.calls, mountCall{op: "move_mount", dirfd: fromDirfd, path: fromPath, toDirfd: toDirfd, toPath: toPath, flags: uint64(flags)})
 	return f.moveErr
 }
@@ -84,7 +88,7 @@ func (f *fakeMountCalls) Close(fd int) error {
 }
 
 func (f *fakeMountCalls) ops() []string {
-	var out []string
+	out := make([]string, 0, len(f.calls))
 	for _, c := range f.calls {
 		out = append(out, c.op)
 	}
@@ -179,7 +183,7 @@ func TestTmpfsMount(t *testing.T) {
 	if err := m.Mount(target, 2000); err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Unmount(target, unix.MNT_DETACH)
+	defer detachMount(t, target)
 
 	ok, err := m.IsMounted(target)
 	if err != nil || !ok {
@@ -197,8 +201,8 @@ func TestTmpfsMount(t *testing.T) {
 			t.Errorf("mount lacks %s (flags %#x)", name, fs.Flags)
 		}
 	}
-	if got := uint64(fs.Blocks) * uint64(fs.Bsize); got != 4<<20 {
-		t.Errorf("size %d, want 4 MiB", got)
+	if got, serr := statfsBytes(fs); serr != nil || got != 4<<20 {
+		t.Errorf("size %d %v, want 4 MiB", got, serr)
 	}
 	var st unix.Stat_t
 	if err := unix.Stat(target, &st); err != nil {
@@ -207,7 +211,7 @@ func TestTmpfsMount(t *testing.T) {
 	if st.Mode&0o7777 != 0o750 || st.Uid != 0 || st.Gid != 2000 {
 		t.Errorf("root dir mode %o uid %d gid %d, want 750 0 2000", st.Mode&0o7777, st.Uid, st.Gid)
 	}
-	if err := os.WriteFile(filepath.Join(target, "f"), []byte("x"), 0o440); err != nil {
+	if err := os.WriteFile(filepath.Join(target, "f"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Unmount(target); err != nil {
@@ -234,33 +238,47 @@ func TestBindReadOnly(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		for _, d := range []string{ro, rw, staging} {
-			unix.Unmount(d, unix.MNT_DETACH)
+			detachMount(t, d)
 		}
 	})
 	m := TmpfsMounter{}
 	if err := m.Mount(staging, 0); err != nil {
 		t.Fatal(err)
 	}
-	held, err := os.OpenFile(filepath.Join(staging, "f"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o440)
+	stagingRoot, err := os.OpenRoot(staging)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer held.Close()
-	if _, err := held.Write([]byte("old")); err != nil {
+	held, err := stagingRoot.OpenFile("f", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if cerr := stagingRoot.Close(); cerr != nil {
+		t.Error(cerr)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Bind(staging, ro, true); err != nil {
+	heldOpen := true
+	defer func() {
+		if heldOpen {
+			if cerr := held.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}
+	}()
+	if _, err = held.Write([]byte("old")); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Bind(staging, rw, false); err != nil {
+	if err = m.Bind(staging, ro, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Bind(staging, rw, false); err != nil {
 		t.Fatal(err)
 	}
 	for d, wantRO := range map[string]bool{ro: true, rw: false} {
-		if ok, err := m.IsMounted(d); !ok || err != nil {
-			t.Errorf("%s: IsMounted = %v, %v", d, ok, err)
+		if ok, mountErr := m.IsMounted(d); !ok || mountErr != nil {
+			t.Errorf("%s: IsMounted = %v, %v", d, ok, mountErr)
 		}
 		var fs unix.Statfs_t
-		if err := unix.Statfs(d, &fs); err != nil {
+		if err = unix.Statfs(d, &fs); err != nil {
 			t.Fatal(err)
 		}
 		if got := fs.Flags&unix.ST_RDONLY != 0; got != wantRO {
@@ -273,7 +291,11 @@ func TestBindReadOnly(t *testing.T) {
 			}
 		}
 	}
-	if _, err := os.OpenFile(filepath.Join(ro, "f"), os.O_RDWR, 0); !errors.Is(err, unix.EROFS) {
+	roRoot, err := os.OpenRoot(ro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := roRoot.OpenFile("f", os.O_RDWR, 0); !errors.Is(err, unix.EROFS) {
 		t.Errorf("O_RDWR open through the read-only bind: %v, want EROFS", err)
 	}
 	if err := held.Truncate(0); err != nil {
@@ -282,10 +304,16 @@ func TestBindReadOnly(t *testing.T) {
 	if _, err := held.WriteAt([]byte("new"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := os.ReadFile(filepath.Join(ro, "f")); err != nil || string(b) != "new" {
+	if b, err := roRoot.ReadFile("f"); err != nil || string(b) != "new" {
 		t.Errorf("read through the read-only bind = %q, %v, want %q", b, err, "new")
 	}
-	held.Close()
+	heldOpen = false
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := roRoot.Close(); err != nil {
+		t.Fatal(err)
+	}
 	for _, d := range []string{ro, rw, staging} {
 		if err := m.Unmount(d); err != nil {
 			t.Fatalf("unmount %s: %v", d, err)
@@ -309,11 +337,11 @@ func TestBindPropagatesReadOnly(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		for _, d := range []string{"ro", "rw"} {
-			unix.Unmount(filepath.Join(shared, d), unix.MNT_DETACH)
-			unix.Unmount(filepath.Join(peer, d), unix.MNT_DETACH)
+			detachMount(t, filepath.Join(shared, d))
+			detachMount(t, filepath.Join(peer, d))
 		}
 		for _, d := range []string{peer, shared, staging} {
-			unix.Unmount(d, unix.MNT_DETACH)
+			detachMount(t, d)
 		}
 	})
 	m := TmpfsMounter{}
@@ -347,13 +375,40 @@ func TestBindPropagatesReadOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(staging, "f"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.OpenFile(filepath.Join(peer, "ro", "f"), os.O_RDWR, 0)
+	f, err := openTestRoot(t, filepath.Join(peer, "ro")).OpenFile("f", os.O_RDWR, 0)
 	if err == nil {
-		f.Close()
+		if cerr := f.Close(); cerr != nil {
+			t.Error(cerr)
+		}
 	}
 	if !errors.Is(err, unix.EROFS) {
 		t.Errorf("O_RDWR open through the propagated read-only bind: %v, want EROFS", err)
 	}
+}
+
+func detachMount(t *testing.T, dir string) {
+	t.Helper()
+	if err := unix.Unmount(dir, unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOENT) {
+		t.Error(err)
+	}
+}
+
+func statfsBytes(fs unix.Statfs_t) (uint64, error) {
+	if fs.Bsize < 0 {
+		return 0, fmt.Errorf("negative block size %d", fs.Bsize)
+	}
+	return fs.Blocks * uint64(fs.Bsize), nil
+}
+
+func readFileIn(dir, name string) (b []byte, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return root.ReadFile(name)
 }
 
 func hasCapSysAdmin() bool {
@@ -378,7 +433,7 @@ func readWithin(t *testing.T, path string) string {
 	}
 	ch := make(chan res, 1)
 	go func() {
-		b, err := os.ReadFile(path)
+		b, err := readFileIn(filepath.Dir(path), filepath.Base(path))
 		ch <- res{b, err}
 	}()
 	select {
@@ -402,8 +457,8 @@ func TestReadOnlyVolumeEndToEnd(t *testing.T) {
 	target := filepath.Join(root, "pods", podAttrs()[AttrPodUID], "volumes", "kubernetes.io~csi", "v1", "mount")
 	staging := filepath.Join(state, "mounts", "csi-v1")
 	t.Cleanup(func() {
-		unix.Unmount(target, unix.MNT_DETACH)
-		unix.Unmount(staging, unix.MNT_DETACH)
+		detachMount(t, target)
+		detachMount(t, staging)
 	})
 	setReload := func(src *fakeSource, v string) {
 		src.mu.Lock()
@@ -431,7 +486,9 @@ func TestReadOnlyVolumeEndToEnd(t *testing.T) {
 		t.Helper()
 		for _, v := range d.volumes {
 			for _, f := range v.files {
-				f.held.Close()
+				if err := f.held.Close(); err != nil {
+					t.Error(err)
+				}
 			}
 		}
 		if err := n.Close(); err != nil {

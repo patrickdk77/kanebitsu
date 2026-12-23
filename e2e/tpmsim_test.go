@@ -4,14 +4,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/google/go-tpm-tools/simulator"
+	"golang.org/x/sys/unix"
 )
 
 // tpmSimArg makes the test binary serve a simulated TPM instead of running
@@ -35,7 +36,9 @@ func requireTPMSimulator(t *testing.T) {
 	if err != nil {
 		t.Skipf("TPM simulator unavailable: %v", err)
 	}
-	sim.Close()
+	if cerr := sim.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
 }
 
 // startTPM returns a symlink to a pseudo-terminal with a simulated TPM
@@ -56,12 +59,14 @@ func (h *harness) startTPM(node string) (*proc, string) {
 	return p, link
 }
 
-func serveSimulatedTPM(link string) error {
+func serveSimulatedTPM(link string) (err error) {
 	sim, err := simulator.Get()
 	if err != nil {
 		return err
 	}
-	defer sim.Close()
+	defer func() {
+		err = errors.Join(err, sim.Close())
+	}()
 	master, slavePath, err := openPTY()
 	if err != nil {
 		return err
@@ -72,16 +77,13 @@ func serveSimulatedTPM(link string) error {
 	if err != nil {
 		return fmt.Errorf("open %s: %w", slavePath, err)
 	}
-	defer syscall.Close(slave)
-	if err := makeRaw(slave); err != nil {
+	defer func() {
+		err = errors.Join(err, syscall.Close(slave))
+	}()
+	if err = makeRaw(slave); err != nil {
 		return err
 	}
-	tmp := link + ".tmp"
-	os.Remove(tmp)
-	if err := os.Symlink(slavePath, tmp); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, filepath.Clean(link)); err != nil {
+	if err = linkInDir(filepath.Dir(link), filepath.Base(link), slavePath); err != nil {
 		return err
 	}
 	fmt.Printf("simulated TPM on %s, linked from %s\n", slavePath, link)
@@ -92,17 +94,35 @@ func serveSimulatedTPM(link string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := sim.Write(cmd); err != nil {
+		if _, err = sim.Write(cmd); err != nil {
 			return fmt.Errorf("simulator: %w", err)
 		}
 		n, err := sim.Read(rsp)
 		if err != nil {
 			return fmt.Errorf("simulator: %w", err)
 		}
-		if err := writeAll(master, rsp[:n]); err != nil {
+		if err = writeAll(master, rsp[:n]); err != nil {
 			return err
 		}
 	}
+}
+
+func linkInDir(dir, name, target string) (err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	tmp := name + ".tmp"
+	if err = root.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err = root.Symlink(target, tmp); err != nil {
+		return err
+	}
+	return root.Rename(tmp, name)
 }
 
 func openPTY() (int, string, error) {
@@ -110,15 +130,12 @@ func openPTY() (int, string, error) {
 	if err != nil {
 		return -1, "", fmt.Errorf("open /dev/ptmx: %w", err)
 	}
-	var unlock int32
-	if err := ioctl(fd, syscall.TIOCSPTLCK, unsafe.Pointer(&unlock)); err != nil {
-		syscall.Close(fd)
-		return -1, "", fmt.Errorf("unlock pty: %w", err)
+	if err = unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0); err != nil {
+		return -1, "", errors.Join(fmt.Errorf("unlock pty: %w", err), syscall.Close(fd))
 	}
-	var n uint32
-	if err := ioctl(fd, syscall.TIOCGPTN, unsafe.Pointer(&n)); err != nil {
-		syscall.Close(fd)
-		return -1, "", fmt.Errorf("pty number: %w", err)
+	n, err := unix.IoctlGetUint32(fd, unix.TIOCGPTN)
+	if err != nil {
+		return -1, "", errors.Join(fmt.Errorf("pty number: %w", err), syscall.Close(fd))
 	}
 	return fd, fmt.Sprintf("/dev/pts/%d", n), nil
 }
@@ -126,8 +143,8 @@ func openPTY() (int, string, error) {
 // makeRaw turns off every line discipline feature, so TPM commands and
 // responses pass through the terminal byte for byte.
 func makeRaw(fd int) error {
-	var tio syscall.Termios
-	if err := ioctl(fd, syscall.TCGETS, unsafe.Pointer(&tio)); err != nil {
+	tio, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	if err != nil {
 		return fmt.Errorf("TCGETS: %w", err)
 	}
 	tio.Iflag &^= syscall.IGNBRK | syscall.BRKINT | syscall.PARMRK | syscall.ISTRIP | syscall.INLCR |
@@ -138,15 +155,8 @@ func makeRaw(fd int) error {
 	tio.Cflag |= syscall.CS8
 	tio.Cc[syscall.VMIN] = 1
 	tio.Cc[syscall.VTIME] = 0
-	if err := ioctl(fd, syscall.TCSETS, unsafe.Pointer(&tio)); err != nil {
+	if err = unix.IoctlSetTermios(fd, unix.TCSETS, tio); err != nil {
 		return fmt.Errorf("TCSETS: %w", err)
-	}
-	return nil
-}
-
-func ioctl(fd int, req uintptr, arg unsafe.Pointer) error {
-	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg)); e != 0 {
-		return e
 	}
 	return nil
 }

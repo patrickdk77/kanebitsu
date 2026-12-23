@@ -170,9 +170,9 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 		if v.target != target {
 			return nil, status.Errorf(codes.FailedPrecondition, "volume %s is already published at %s", id, v.target)
 		}
-		tokens, ok, err := ParseTokens(attrs)
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
+		tokens, ok, terr := ParseTokens(attrs)
+		if terr != nil {
+			return nil, status.Error(codes.InvalidArgument, terr.Error())
 		}
 		d.dropEmptyAudience(tokens.EmptyAudience)
 		if ok {
@@ -270,20 +270,29 @@ func (d *Driver) publish(ctx context.Context, id, target string, va VolumeAttrib
 			}
 		}
 	}()
-	if err := os.MkdirAll(filepath.Dir(staging), 0o700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(staging), 0o700); err != nil {
 		return nil, status.Errorf(codes.Internal, "create %s: %v", filepath.Dir(staging), err)
 	}
 	for _, dir := range []string{staging, target} {
-		if err := os.MkdirAll(dir, 0o750); err != nil {
+		if err = os.MkdirAll(dir, 0o750); err != nil {
 			return nil, status.Errorf(codes.Internal, "create %s: %v", dir, err)
 		}
 	}
-	if err := d.mounter.Mount(staging, gid); err != nil {
+	if err = d.mounter.Mount(staging, gid); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if err := d.mounter.Bind(staging, target, readonly); err != nil {
+	if err = d.mounter.Bind(staging, target, readonly); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	stagingRoot, err := os.OpenRoot(staging)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "open %s: %v", staging, err)
+	}
+	defer func() {
+		if cerr := stagingRoot.Close(); cerr != nil {
+			err = errors.Join(err, status.Errorf(codes.Internal, "close %s: %v", staging, cerr))
+		}
+	}()
 
 	for _, ref := range va.Refs {
 		value, err := d.src.Mount(ctx, va.Pod, ref)
@@ -291,7 +300,7 @@ func (d *Driver) publish(ctx context.Context, id, target string, va VolumeAttrib
 			return nil, status.Errorf(sourceCode(err), "secret %s: %v", ref.ID, err)
 		}
 		path := filepath.Join(staging, ref.File)
-		held, key, err := d.writeFile(path, value, va.FileMode, gid)
+		held, key, err := d.writeFile(stagingRoot, ref.File, value, va.FileMode, gid)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "write %s: %v", path, err)
 		}
@@ -323,23 +332,23 @@ func sourceCode(err error) codes.Code {
 	return codes.Unavailable
 }
 
-func (d *Driver) writeFile(path string, value []byte, mode os.FileMode, gid int) (_ *os.File, _ reload.Key, err error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, mode)
+func (d *Driver) writeFile(root *os.Root, name string, value []byte, mode os.FileMode, gid int) (_ *os.File, _ reload.Key, err error) {
+	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, mode)
 	if err != nil {
 		return nil, reload.Key{}, err
 	}
 	defer func() {
 		if err != nil {
-			f.Close()
+			err = errors.Join(err, f.Close())
 		}
 	}()
-	if _, err := f.Write(value); err != nil {
+	if _, err = f.Write(value); err != nil {
 		return nil, reload.Key{}, err
 	}
-	if err := d.Chown(f, 0, gid); err != nil {
+	if err = d.Chown(f, 0, gid); err != nil {
 		return nil, reload.Key{}, err
 	}
-	if err := f.Chmod(mode); err != nil {
+	if err = f.Chmod(mode); err != nil {
 		return nil, reload.Key{}, err
 	}
 	key, err := fileKey(f)
@@ -354,7 +363,7 @@ func fileKey(f *os.File) (reload.Key, error) {
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return reload.Key{}, err
 	}
-	return reload.Key{Dev: uint64(st.Dev), Ino: st.Ino}, nil
+	return reload.Key{Dev: st.Dev, Ino: st.Ino}, nil
 }
 
 func (d *Driver) track(f *secretFile) {
@@ -460,7 +469,7 @@ func (d *Driver) Restore() error {
 		if e.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		st, err := loadState(filepath.Join(dir, name))
+		st, err := loadState(dir, name)
 		if err != nil {
 			d.log.Error("skip volume state", "file", name, "err", err)
 			continue
@@ -485,7 +494,7 @@ func (d *Driver) Restore() error {
 		v := &volume{id: st.VolumeID, target: st.TargetPath, pod: reload.NewPod(st.Pod.identity()), refs: st.Refs}
 		for _, ref := range st.Refs {
 			path := filepath.Join(staging, ref.File)
-			value, held, key, err := openWithin(path)
+			value, held, key, err := openWithin(path, d.log)
 			if errors.Is(err, errNotRegular) {
 				d.log.Warn("skipping a secret file that is no longer a regular file", "volume", st.VolumeID, "path", path, "err", err)
 				continue
@@ -525,7 +534,7 @@ type openResult struct {
 	err   error
 }
 
-func openWithin(path string) ([]byte, *os.File, reload.Key, error) {
+func openWithin(path string, log *slog.Logger) ([]byte, *os.File, reload.Key, error) {
 	open := restoreOpen
 	done := make(chan openResult, 1)
 	go func() {
@@ -541,7 +550,9 @@ func openWithin(path string) ([]byte, *os.File, reload.Key, error) {
 	case <-timer.C:
 		go func() {
 			if r := <-done; r.held != nil {
-				r.held.Close()
+				if err := r.held.Close(); err != nil {
+					log.Error("close a secret file opened after the restore timeout", "path", path, "err", err)
+				}
 			}
 		}()
 		return nil, nil, reload.Key{}, fmt.Errorf("not opened and read within %v", restoreFileTimeout)
@@ -549,17 +560,17 @@ func openWithin(path string) ([]byte, *os.File, reload.Key, error) {
 }
 
 func openFile(path string) (_ []byte, _ *os.File, _ reload.Key, err error) {
-	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0) //nolint:gosec // O_NOFOLLOW refuses a planted symlink; os.Root would follow one inside the root
 	if err != nil {
 		return nil, nil, reload.Key{}, err
 	}
 	defer func() {
 		if err != nil {
-			f.Close()
+			err = errors.Join(err, f.Close())
 		}
 	}()
 	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+	if err = unix.Fstat(int(f.Fd()), &st); err != nil {
 		return nil, nil, reload.Key{}, err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
@@ -572,7 +583,7 @@ func openFile(path string) (_ []byte, _ *os.File, _ reload.Key, err error) {
 	if len(value) > maxFileSize {
 		return nil, nil, reload.Key{}, fmt.Errorf("larger than %d bytes", maxFileSize)
 	}
-	return value, f, reload.Key{Dev: uint64(st.Dev), Ino: st.Ino}, nil
+	return value, f, reload.Key{Dev: st.Dev, Ino: st.Ino}, nil
 }
 
 func (d *Driver) HandleEvent(ev fanotify.Event) {

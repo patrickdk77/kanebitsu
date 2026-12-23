@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -76,7 +77,9 @@ func Main(ctx context.Context, d Deps, args []string) int {
 	if err == nil {
 		return 0
 	}
-	fmt.Fprintf(a.deps.Stderr, "kanebitsu: %v\n", err)
+	if _, werr := fmt.Fprintf(a.deps.Stderr, "kanebitsu: %v\n", err); werr != nil {
+		fmt.Fprintf(os.Stderr, "kanebitsu: %v (writing the error failed: %v)\n", err, werr)
+	}
 	var ee *exitError
 	if errors.As(err, &ee) && ee.code != 0 {
 		return ee.code
@@ -84,14 +87,14 @@ func Main(ctx context.Context, d Deps, args []string) int {
 	return 1
 }
 
-func (a *App) Run(ctx context.Context, args []string) error {
+func (a *App) Run(ctx context.Context, args []string) (err error) {
 	root := a.Command()
 	root.SetArgs(args)
 	root.SetOut(a.deps.Stdout)
 	root.SetErr(a.deps.Stderr)
 	defer func() {
 		if c, ok := a.signerCache.(interface{ Close() error }); ok {
-			c.Close()
+			err = errors.Join(err, c.Close())
 		}
 	}()
 	return root.ExecuteContext(ctx)
@@ -100,6 +103,7 @@ func (a *App) Run(ctx context.Context, args []string) error {
 func (a *App) Command() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "kanebitsu",
+		Version:       a.deps.Version,
 		Short:         "Admin CLI for the kanebitsu KMS plugin and unlock webhook",
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -380,7 +384,7 @@ func (a *App) buildSigner(ctx context.Context) (Signer, error) {
 				return a.deps.Prompt.Password("Passphrase for " + sc.SSH.KeyFile + ": ")
 			})
 		case sc.SSH.Agent != "":
-			return sshsigner.FromAgent(sc.ID, sc.SSH.Agent)
+			return sshsigner.FromAgent(ctx, sc.ID, sc.SSH.Agent)
 		}
 		return nil, errors.New("signer.ssh: set keyFile or agent")
 	case sc.MLDSA != nil:

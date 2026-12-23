@@ -119,7 +119,7 @@ func New(ctx context.Context, cfg Config) (api.SecretSource, error) {
 }
 
 // NewAgent builds the agent and starts its peer server and EndpointSlice
-// watch. ctx bounds the agent's lifetime: cancelling it stops both.
+// watch. ctx bounds the agent's lifetime: canceling it stops both.
 func NewAgent(ctx context.Context, cfg Config) (*Agent, error) {
 	a, err := newAgent(cfg)
 	if err != nil {
@@ -129,8 +129,7 @@ func NewAgent(ctx context.Context, cfg Config) (*Agent, error) {
 		a.log.Warn("mlockall failed, secret values may be swapped to disk", "err", err)
 	}
 	if err := a.start(ctx); err != nil {
-		a.Close()
-		return nil, err
+		return nil, errors.Join(err, a.Close())
 	}
 	return a, nil
 }
@@ -216,11 +215,14 @@ func (a *Agent) start(ctx context.Context) error {
 		<-a.ctx.Done()
 		stop()
 		if a.srv != nil {
-			a.srv.Close()
+			if err := a.srv.Close(); err != nil {
+				a.log.Warn("close peer server", "err", err)
+			}
 		}
 	}()
 	if a.cfg.ListenAddr != "" {
-		ln, err := net.Listen("tcp", a.cfg.ListenAddr)
+		var lc net.ListenConfig
+		ln, err := lc.Listen(ctx, "tcp", a.cfg.ListenAddr)
 		if err != nil {
 			return fmt.Errorf("source: listen %s: %w", a.cfg.ListenAddr, err)
 		}

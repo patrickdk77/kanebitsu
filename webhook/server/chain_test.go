@@ -64,7 +64,9 @@ var otherNodes = []api.NodeInfo{{Name: "m1", TPMWrapPub: "wrap-m1", TPMAKPub: "a
 
 func TestRefreshRefusesFork(t *testing.T) {
 	var lb *logBuf
-	path := filepath.Join(t.TempDir(), "generation")
+	dir := t.TempDir()
+	root := openTestRoot(t, dir)
+	path := filepath.Join(dir, "generation")
 	e := newEnv(t, func(o *Options) {
 		lb = captureLog(t, o)
 		o.Generation = NewGenerationFile(path)
@@ -74,8 +76,8 @@ func TestRefreshRefusesFork(t *testing.T) {
 		t.Fatalf("refresh: %v %v", rec, err)
 	}
 	want := "3 " + keyring.BodyHash(real[2].Body) + "\n"
-	if b, _ := os.ReadFile(path); string(b) != want {
-		t.Fatalf("generation file %q, want %q", b, want)
+	if b, rerr := root.ReadFile("generation"); rerr != nil || string(b) != want {
+		t.Fatalf("generation file %q %v, want %q", b, rerr, want)
 	}
 
 	forks := map[string][]api.SignedRecord{
@@ -89,8 +91,8 @@ func TestRefreshRefusesFork(t *testing.T) {
 		if err != nil || rec.Generation != 3 || len(rec.Nodes) != 1 {
 			t.Fatalf("%s: fork replaced the record: %+v %v", name, rec, err)
 		}
-		if b, _ := os.ReadFile(path); string(b) != want {
-			t.Fatalf("%s: generation file %q, want %q", name, b, want)
+		if b, rerr := root.ReadFile("generation"); rerr != nil || string(b) != want {
+			t.Fatalf("%s: generation file %q %v, want %q", name, b, rerr, want)
 		}
 	}
 	if !strings.Contains(lb.String(), "level=ERROR") || !strings.Contains(lb.String(), errFork.Error()) {
@@ -107,13 +109,15 @@ func TestRefreshRefusesFork(t *testing.T) {
 	if rec, err := again.srv.Refresh(context.Background()); err != nil || rec.Generation != 4 || len(rec.Nodes) != 2 {
 		t.Fatalf("chain that extends the verified record: %+v %v", rec, err)
 	}
-	if b, _ := os.ReadFile(path); string(b) != "4 "+keyring.BodyHash(ext[3].Body)+"\n" {
-		t.Fatalf("generation file after the extension %q", b)
+	if b, rerr := root.ReadFile("generation"); rerr != nil || string(b) != "4 "+keyring.BodyHash(ext[3].Body)+"\n" {
+		t.Fatalf("generation file after the extension %q %v", b, rerr)
 	}
 }
 
 func TestGenerationFileAdoptsOldFormat(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "generation")
+	dir := t.TempDir()
+	root := openTestRoot(t, dir)
+	path := filepath.Join(dir, "generation")
 	if err := os.WriteFile(path, []byte("3\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -126,8 +130,8 @@ func TestGenerationFileAdoptsOldFormat(t *testing.T) {
 	if rec, err := e.srv.Refresh(context.Background()); err != nil || rec.Generation != 3 {
 		t.Fatalf("refresh over an old file: %+v %v", rec, err)
 	}
-	if b, _ := os.ReadFile(path); string(b) != "3 "+keyring.BodyHash(chainOf(t, 3)[2].Body)+"\n" {
-		t.Fatalf("hash not written on first verify: %q", b)
+	if b, rerr := root.ReadFile("generation"); rerr != nil || string(b) != "3 "+keyring.BodyHash(chainOf(t, 3)[2].Body)+"\n" {
+		t.Fatalf("hash not written on first verify: %q %v", b, rerr)
 	}
 	e.chain.set([][]api.SignedRecord{chainWith(t, 3, signers, otherNodes)}, nil)
 	if rec, _ := e.srv.Refresh(context.Background()); len(rec.Nodes) != 1 {

@@ -4,6 +4,8 @@ import (
 	"crypto/hkdf"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"math"
 
 	"go.dedis.ch/kyber/v4"
 	"go.dedis.ch/kyber/v4/group/edwards25519"
@@ -45,7 +47,10 @@ func decodeShare(b []byte) (kyber.Scalar, error) {
 // randomness, so any holder of a group secret can rebuild the whole
 // polynomial and evaluate a new share point under any group, including
 // groups that Unlock never visited.
-func groupPoly(secret kyber.Scalar, nodeID string, t int) *share.PriPoly {
+func groupPoly(secret kyber.Scalar, nodeID string, t int) (*share.PriPoly, error) {
+	if t < 0 || t > math.MaxUint32 {
+		return nil, fmt.Errorf("group %s: threshold %d is out of range", nodeID, t)
+	}
 	sb := scalarBytes(secret)
 	seed, err := hkdf.Key(sha256.New, sb, nil, "kanebitsu poly v1\x00"+nodeID, 32)
 	clear(sb)
@@ -54,14 +59,17 @@ func groupPoly(secret kyber.Scalar, nodeID string, t int) *share.PriPoly {
 	}
 	xof := suite.XOF(seed)
 	clear(seed)
-	return share.NewPriPoly(suite, uint32(t), secret.Clone(), xof)
+	return share.NewPriPoly(suite, uint32(t), secret.Clone(), xof), nil
 }
 
-func childShare(secret kyber.Scalar, nodeID string, t int, idx uint32) kyber.Scalar {
-	p := groupPoly(secret, nodeID, t)
+func childShare(secret kyber.Scalar, nodeID string, t int, idx uint32) (kyber.Scalar, error) {
+	p, err := groupPoly(secret, nodeID, t)
+	if err != nil {
+		return nil, err
+	}
 	v := p.Eval(idx).V
 	wipePoly(p)
-	return v
+	return v, nil
 }
 
 func wipePoly(p *share.PriPoly) {

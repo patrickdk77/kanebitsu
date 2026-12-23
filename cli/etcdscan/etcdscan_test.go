@@ -110,7 +110,7 @@ func TestScan(t *testing.T) {
 	if cm := rep.Resources[1]; cm.Total != 1 || cm.Counts[Identity] != 1 {
 		t.Fatalf("configmaps %+v", cm)
 	}
-	var notWanted []string
+	notWanted := make([]string, 0, len(rep.NotWanted))
 	for _, o := range rep.NotWanted {
 		notWanted = append(notWanted, o.Key+"="+o.KeyID)
 	}
@@ -166,7 +166,9 @@ func TestEtcdReader(t *testing.T) {
 	if err != nil || !kv.deadline || kv.opts != 3 || rev != 9 || !more || len(kvs) != 1 || kvs[0].Key != "/registry/secrets/x" {
 		t.Fatalf("range: %v %v deadline %v opts %d rev %d", kvs, err, kv.deadline, kv.opts, rev)
 	}
-	NewReader(kv, 0).Range(context.Background(), "a", "b", 10, 0)
+	if _, _, _, err = NewReader(kv, 0).Range(context.Background(), "a", "b", 10, 0); err != nil {
+		t.Fatal(err)
+	}
 	if kv.deadline || kv.opts != 2 {
 		t.Fatalf("no timeout: deadline %v opts %d", kv.deadline, kv.opts)
 	}

@@ -86,7 +86,7 @@ func LoadConfig(path string, mustExist bool) (*Config, error) {
 	if path == "" {
 		return cfg, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if errors.Is(err, fs.ErrNotExist) && !mustExist {
 		return cfg, nil
 	}
@@ -159,7 +159,7 @@ func splitList(in []string) []string {
 }
 
 func readJSONOrYAML(path string, out any) error {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return err
 	}

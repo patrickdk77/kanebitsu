@@ -1,0 +1,249 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.27"
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  binaries:
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        arch:
+          - amd64
+          - arm64
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - env:
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          suffix="${GITHUB_REF_NAME}_${GOOS}_${GOARCH}"
+          for pkg in kmsplugin/cmd/kanebitsu-kms cli/cmd/kanebitsu webhook/cmd/kanebitsu-webhook nodeagent/cmd/kanebitsu-node; do
+            go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o "dist/${pkg##*/}_${suffix}" "./$pkg"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@v7
+      - run: command -v envsubst >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends gettext-base)
+      - run: |
+          export KANEBITSU_IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          export KANEBITSU_IMAGE_TAG="${GITHUB_REF_NAME}"
+          bundle="$RUNNER_TEMP/bundle"
+          mkdir -p dist "$bundle"
+          cp -a deploy "$bundle/"
+          while IFS= read -r -d '' f; do
+            envsubst "\$KANEBITSU_IMAGE_REPO \$KANEBITSU_IMAGE_TAG" <"$f" >"$bundle/$f"
+          done < <(find deploy -type f -print0)
+          tar -czf "dist/kanebitsu-deploy_${GITHUB_REF_NAME}.tar.gz" -C "$bundle" deploy
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deploy
+          path: dist/*
+          if-no-files-found: error
+
+  docker:
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        image:
+          - kanebitsu-node
+          - kanebitsu-webhook
+        platform:
+          - linux/amd64
+          - linux/arm64
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - id: prep
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          {
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/${IMAGE_NAME}"
+            echo "date=$(git log -1 --format=%cI)"
+            echo "artifact=digest-${IMAGE_NAME}-${PLATFORM//\//-}"
+          } >>"$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: build/${{ matrix.image }}.Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BUILD_GOOS=linux
+            BUILD_VERSION=${{ github.ref_name }}
+            BUILD_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.prep.outputs.date }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          outputs: type=image,name=${{ steps.prep.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+      - env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.prep.outputs.artifact }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-manifest:
+    needs: docker
+    strategy:
+      fail-fast: true
+      matrix:
+        image:
+          - kanebitsu-node
+          - kanebitsu-webhook
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-${{ matrix.image }}-*
+          merge-multiple: true
+      - id: prep
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+          IMAGE_REPO: ${{ vars.KANEBITSU_IMAGE_REPO }}
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/${IMAGE_NAME}" >>"$GITHUB_OUTPUT"
+          if [ -n "$IMAGE_REPO" ]; then
+            echo "mirror=${IMAGE_REPO}/${IMAGE_NAME}" >>"$GITHUB_OUTPUT"
+            echo "host=${IMAGE_REPO%%/*}" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            ${{ steps.prep.outputs.image }}
+            ${{ steps.prep.outputs.mirror }}
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{raw}}
+            type=semver,pattern=v{{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+            type=semver,pattern=v{{major}},enable=${{ !contains(github.ref_name, '-') }}
+      - working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ steps.prep.outputs.image }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          tags=()
+          while read -r tag; do
+            tags+=(-t "$tag")
+          done < <(jq -r --arg image "$IMAGE:" '.tags[] | select(startswith($image))' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do
+            sources+=("$IMAGE@sha256:$digest")
+          done
+          docker buildx imagetools create --annotation "index:org.opencontainers.image.source=$SOURCE" "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:${DOCKER_METADATA_OUTPUT_VERSION}"
+      - if: steps.prep.outputs.mirror != ''
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ steps.prep.outputs.image }}
+          MIRROR: ${{ steps.prep.outputs.mirror }}
+          HOST: ${{ steps.prep.outputs.host }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$HOST" | jq -r .value)
+          echo "::add-mask::$token"
+          echo "$token" | docker login "$HOST" -u oidc --password-stdin
+          tags=()
+          while read -r tag; do
+            tags+=(-t "$tag")
+          done < <(jq -r --arg image "$MIRROR:" '.tags[] | select(startswith($image))' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do
+            sources+=("$IMAGE@sha256:$digest")
+          done
+          docker buildx imagetools create --annotation "index:org.opencontainers.image.source=$SOURCE" "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$MIRROR:${DOCKER_METADATA_OUTPUT_VERSION}"
+
+  release:
+    needs:
+      - binaries
+      - deploy
+      - docker-manifest
+    runs-on: ubuntu-slim
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: binaries-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: deploy
+          path: dist
+      - working-directory: dist
+        run: sha256sum -- * >SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in
+          *-*) flags+=(--prerelease) ;;
+          esac
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${flags[@]}"
+          fi
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*

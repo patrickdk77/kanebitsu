@@ -41,7 +41,9 @@ func newPKI(t *testing.T) *pki {
 	}
 	p := &pki{dir: t.TempDir(), caCert: certPEM, caKey: keyPEM, caPool: x509.NewCertPool()}
 	p.caPool.AppendCertsFromPEM(certPEM)
-	os.WriteFile(filepath.Join(p.dir, "ca.pem"), certPEM, 0o600)
+	if ferr := os.WriteFile(filepath.Join(p.dir, "ca.pem"), certPEM, 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	return p
 }
 
@@ -61,8 +63,12 @@ func (p *pki) issue(t *testing.T, cn string, server bool) (tls.Certificate, stri
 func writePair(t *testing.T, dir, cn string, certPEM, keyPEM []byte) (tls.Certificate, string, string) {
 	t.Helper()
 	certPath, keyPath := filepath.Join(dir, cn+".crt"), filepath.Join(dir, cn+".key")
-	os.WriteFile(certPath, certPEM, 0o600)
-	os.WriteFile(keyPath, keyPEM, 0o600)
+	if ferr := os.WriteFile(certPath, certPEM, 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
+	if ferr := os.WriteFile(keyPath, keyPEM, 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +96,9 @@ func newClassicPKI(t *testing.T) *classicPKI {
 	}
 	cert, _ := x509.ParseCertificate(der)
 	p := &classicPKI{dir: t.TempDir(), caCert: cert, caKey: key}
-	os.WriteFile(filepath.Join(p.dir, "ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	if ferr := os.WriteFile(filepath.Join(p.dir, "ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	return p
 }
 
@@ -125,7 +133,9 @@ func statusHandler(t *testing.T) http.Handler {
 			if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 				cn = r.TLS.PeerCertificates[0].Subject.CommonName
 			}
-			json.NewEncoder(w).Encode(api.Status{Node: "m1", Cluster: cn})
+			if jerr := json.NewEncoder(w).Encode(api.Status{Node: "m1", Cluster: cn}); jerr != nil {
+				t.Error(jerr)
+			}
 		case api.AdminPathPropose:
 			http.Error(w, "activate refused: key k2 is not loaded on this node", http.StatusConflict)
 		case api.AdminPathChain:
@@ -138,7 +148,9 @@ func statusHandler(t *testing.T) http.Handler {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			json.NewEncoder(w).Encode(api.ChainResponse{Chain: []api.SignedRecord{{Body: []byte(`{"generation":1}`)}}})
+			if jerr := json.NewEncoder(w).Encode(api.ChainResponse{Chain: []api.SignedRecord{{Body: []byte(`{"generation":1}`)}}}); jerr != nil {
+				t.Error(jerr)
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -171,7 +183,7 @@ func TestMutualTLS(t *testing.T) {
 	if err != nil || len(chain) != 1 {
 		t.Fatalf("chain %v %v", chain, err)
 	}
-	if err := c.Push(ctx, append(chain, api.SignedRecord{Body: []byte(`{"generation":2}`)})); err != nil {
+	if err = c.Push(ctx, append(chain, api.SignedRecord{Body: []byte(`{"generation":2}`)})); err != nil {
 		t.Fatalf("push: %v", err)
 	}
 	_, err = c.Propose(ctx, api.ProposeRequest{Action: api.ProposeActivate, KeyID: "k2"})
@@ -198,13 +210,22 @@ func TestMutualTLS(t *testing.T) {
 
 func TestUnixSocket(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "admin.sock")
-	ln, err := net.Listen("unix", path)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: statusHandler(t)}
-	go srv.Serve(ln)
-	defer srv.Close()
+	srv := &http.Server{Handler: statusHandler(t), ReadHeaderTimeout: 10 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
+	defer func() {
+		if cerr := srv.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+		if serr := <-serveErr; !errors.Is(serr, http.ErrServerClosed) {
+			t.Error(serr)
+		}
+	}()
 	st, err := NewUnix(path, 5*time.Second).Status(context.Background())
 	if err != nil || st.Node != "m1" {
 		t.Fatalf("status %+v %v", st, err)
@@ -218,7 +239,9 @@ func TestWebhookPendingShapes(t *testing.T) {
 	list := []api.PendingUnlock{{ID: "p1", Context: api.UnlockContext{Node: "m2"}}}
 	for name, body := range map[string]any{"array": list, "object": map[string]any{"pending": list}} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			json.NewEncoder(w).Encode(body)
+			if jerr := json.NewEncoder(w).Encode(body); jerr != nil {
+				t.Error(jerr)
+			}
 		}))
 		got, err := NewWebhook(srv.URL+"/", http.DefaultClient).Pending(context.Background())
 		srv.Close()
@@ -254,7 +277,9 @@ func TestPostQuantumTLS(t *testing.T) {
 	var seen tls.ConnectionState
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = *r.TLS
-		json.NewEncoder(w).Encode(api.Status{Node: "m1"})
+		if jerr := json.NewEncoder(w).Encode(api.Status{Node: "m1"}); jerr != nil {
+			t.Error(jerr)
+		}
 	})
 	start := func(mod func(*tls.Config)) *httptest.Server {
 		srv := httptest.NewUnstartedServer(handler)
@@ -286,7 +311,7 @@ func TestPostQuantumTLS(t *testing.T) {
 		t.Fatal("handshake without a hybrid key exchange succeeded")
 	}
 
-	srv = start(func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 })
+	srv = start(func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 }) //nolint:gosec // a TLS 1.2 server the client must refuse
 	if _, err := NewHTTPS(srv.URL, cfg, 5*time.Second).Status(ctx); err == nil {
 		t.Fatal("TLS 1.2 handshake succeeded")
 	}
@@ -297,7 +322,9 @@ func hybridServer(t *testing.T, cert tls.Certificate, clientCAs *x509.CertPool, 
 	var seen tls.ConnectionState
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = *r.TLS
-		json.NewEncoder(w).Encode(api.Status{Node: "m1"})
+		if jerr := json.NewEncoder(w).Encode(api.Status{Node: "m1"}); jerr != nil {
+			t.Error(jerr)
+		}
 	}))
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, CurvePreferences: pqtls.Curves}
 	if clientCAs != nil {

@@ -15,8 +15,24 @@ import (
 	"github.com/patrickdk77/kanebitsu/api"
 )
 
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return root
+}
+
 func TestMLDSAKeyFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "admin.key")
+	dir := t.TempDir()
+	root := openTestRoot(t, dir)
+	path := filepath.Join(dir, "admin.key")
 	pubB64, err := GenerateMLDSAKey(path)
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +44,7 @@ func TestMLDSAKeyFile(t *testing.T) {
 	if st.Mode().Perm() != 0o600 {
 		t.Fatalf("key file mode %v, want 0600", st.Mode().Perm())
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := root.ReadFile("admin.key")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,10 +75,10 @@ func TestMLDSAKeyFile(t *testing.T) {
 	if err != nil || again != pubB64 {
 		t.Fatalf("MLDSAPublicKey: %v", err)
 	}
-	if _, err := GenerateMLDSAKey(path); err == nil {
+	if _, err = GenerateMLDSAKey(path); err == nil {
 		t.Fatal("generated over an existing key file")
 	}
-	after, err := os.ReadFile(path)
+	after, err := root.ReadFile("admin.key")
 	if err != nil || !bytes.Equal(after, raw) {
 		t.Fatal("a refused generate changed the key file")
 	}

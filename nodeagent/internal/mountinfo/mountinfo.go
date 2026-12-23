@@ -2,6 +2,7 @@ package mountinfo
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -83,12 +84,14 @@ func Top(mounts []Mount, path string) (Mount, bool) {
 	return Mount{}, false
 }
 
-func Lookup(path string) (Mount, bool, error) {
+func Lookup(path string) (_ Mount, _ bool, err error) {
 	f, err := os.Open("/proc/self/mountinfo")
 	if err != nil {
 		return Mount{}, false, err
 	}
-	defer f.Close()
+	defer func() {
+		err = errors.Join(err, f.Close())
+	}()
 	mounts, err := Parse(f)
 	if err != nil {
 		return Mount{}, false, err

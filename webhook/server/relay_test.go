@@ -234,7 +234,7 @@ func TestRelayInputCaps(t *testing.T) {
 	exp := e.clock.Now().Add(10 * time.Minute)
 	body := approvalBody(p, api.DecisionApprove, exp)
 
-	var full []api.SealedInput
+	full := make([]api.SealedInput, 0, maxInputs)
 	for _, id := range ids[:maxInputs] {
 		full = append(full, in(id, "v-"+id))
 	}

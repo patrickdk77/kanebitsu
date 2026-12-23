@@ -47,7 +47,7 @@ func newFakeWebhook(t *testing.T, tc *tls.Config) *fakeWebhook {
 		f.mu.Unlock()
 		switch r.URL.Path {
 		case api.WebhookPathPending:
-			writeJSON(w, []api.PendingUnlock{{ID: "p-1", Context: api.UnlockContext{Cluster: "prod", Node: "m2", KeyID: "k1", SlotID: "tang-0"}}})
+			writeJSON(t, w, []api.PendingUnlock{{ID: "p-1", Context: api.UnlockContext{Cluster: "prod", Node: "m2", KeyID: "k1", SlotID: "tang-0"}}})
 		case api.WebhookPathApprove:
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -193,7 +193,7 @@ func TestWebhookSystemRoots(t *testing.T) {
 	dir := isolate(t)
 	ecdsaCA, cert := ecdsaServer(t, dir)
 	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(must(os.ReadFile(ecdsaCA)))
+	roots.AppendCertsFromPEM(readTestFile(t, ecdsaCA))
 	d := Deps{SystemRoots: roots}
 
 	srv := newFakeWebhook(t, hybridOnlyServer(cert))
@@ -212,14 +212,14 @@ func TestWebhookSystemRoots(t *testing.T) {
 	}
 
 	for name, mod := range map[string]func(*tls.Config){
-		"TLS 1.2 only":          func(c *tls.Config) { c.MinVersion = tls.VersionTLS12; c.MaxVersion = tls.VersionTLS12 },
+		"TLS 1.2 only":          func(c *tls.Config) { c.MinVersion = tls.VersionTLS12; c.MaxVersion = tls.VersionTLS12 }, //nolint:gosec // a TLS 1.2 webhook the CLI must refuse
 		"classical groups only": func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384} },
 	} {
 		c := hybridOnlyServer(cert)
 		mod(c)
 		bad := newFakeWebhook(t, c)
-		r := runCLI(t, d, "--webhook", bad.URL, "webhook", "pending")
-		if lines, _ := bad.requests(); r.code == 0 || len(lines) != 0 {
+		r = runCLI(t, d, "--webhook", bad.URL, "webhook", "pending")
+		if lines, _ = bad.requests(); r.code == 0 || len(lines) != 0 {
 			t.Errorf("%s: %d %q, %d requests", name, r.code, r.out, len(lines))
 		}
 	}
@@ -265,7 +265,7 @@ func TestWebhookClientCertificate(t *testing.T) {
 	}
 
 	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(must(os.ReadFile(srvFiles.CA)))
+	pool.AppendCertsFromPEM(readTestFile(t, srvFiles.CA))
 	srvCert, err := tls.LoadX509KeyPair(srvFiles.Cert, srvFiles.Key)
 	if err != nil {
 		t.Fatal(err)
@@ -299,7 +299,7 @@ func TestWebhookClientCertificate(t *testing.T) {
 
 	ecdsaCA, ecdsaCert := ecdsaServer(t, dir)
 	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(must(os.ReadFile(ecdsaCA)))
+	roots.AppendCertsFromPEM(readTestFile(t, ecdsaCA))
 	other, otherThp, otherSeen := stockTang(t, ecdsaCert, nil)
 	r = runCLI(t, Deps{SystemRoots: roots}, "--webhook", tang.URL, "--webhook-ca", srvFiles.CA, "--webhook-cert", whClient.Cert, "--webhook-key", whClient.Key, "webhook", "thumbprint", other.URL)
 	if r.code != 0 || r.out != "thp "+otherThp+"\nkem none\n" || len(*otherSeen) != 2 || len((*otherSeen)[0].PeerCertificates) != 0 {
@@ -365,9 +365,13 @@ func TestWebhookTLSSettingsValidated(t *testing.T) {
 	}
 
 	cfgDir := filepath.Join(dir, ".config", "kanebitsu")
-	os.MkdirAll(cfgDir, 0o700)
+	if ferr := os.MkdirAll(cfgDir, 0o700); ferr != nil {
+		t.Fatal(ferr)
+	}
 	cfg := "webhook:\n  url: " + srv.URL + "\n  ca: ~/wh/ca.crt\n  serverCertSHA256: " + pin + "\n  cert: ~/whc/tls.crt\n  key: ~/whc/tls.key\n"
-	os.WriteFile(filepath.Join(cfgDir, "cli.yaml"), []byte(cfg), 0o600)
+	if ferr := os.WriteFile(filepath.Join(cfgDir, "cli.yaml"), []byte(cfg), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	r := runCLI(t, Deps{}, "webhook", "pending")
 	if r.code != 0 || !strings.Contains(r.out, "p-1") {
 		t.Fatalf("settings from cli.yaml: %d %s", r.code, r.err)
@@ -389,7 +393,7 @@ func TestWebhookUnsentClientCertificate(t *testing.T) {
 	good := issue(t, caDir, filepath.Join(dir, "good"), "--cn", "alice", "--client")
 	stray := issue(t, otherCA, filepath.Join(dir, "stray"), "--cn", "alice", "--client")
 	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(must(os.ReadFile(srvFiles.CA)))
+	pool.AppendCertsFromPEM(readTestFile(t, srvFiles.CA))
 	tc := serverConfig(t, srvFiles, tls.VerifyClientCertIfGiven)
 	tc.ClientCAs = pool
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -397,7 +401,7 @@ func TestWebhookUnsentClientCertificate(t *testing.T) {
 			http.Error(w, "client certificate required", http.StatusUnauthorized)
 			return
 		}
-		writeJSON(w, []api.PendingUnlock{})
+		writeJSON(t, w, []api.PendingUnlock{})
 	}))
 	srv.TLS = tc
 	srv.StartTLS()

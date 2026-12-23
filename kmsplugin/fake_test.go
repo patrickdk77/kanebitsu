@@ -699,7 +699,7 @@ func (n fakeNode) NodeInfo() (api.NodeInfo, error) {
 }
 
 func nodes(names ...string) []api.NodeInfo {
-	var out []api.NodeInfo
+	out := make([]api.NodeInfo, 0, len(names))
 	for _, n := range names {
 		ni, _ := fakeNode{n}.NodeInfo()
 		out = append(out, ni)

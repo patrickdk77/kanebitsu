@@ -776,7 +776,7 @@ func describeNode(n api.NodeInfo) string {
 
 func keyFingerprint(b64 string) string {
 	if b64 == "" {
-		return "none"
+		return noneText
 	}
 	raw, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {

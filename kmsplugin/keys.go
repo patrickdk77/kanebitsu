@@ -215,7 +215,7 @@ func (p *Plugin) autoUnlock(ctx context.Context, id string, attempt int, entry a
 			}
 		}
 	}
-	if answer != nil && lastErr != answer {
+	if answer != nil && !errors.Is(lastErr, answer) {
 		lastErr = errors.Join(answer, lastErr)
 	}
 	if lastErr == nil {

@@ -181,16 +181,16 @@ func TestTLSRefusesClassicalPeers(t *testing.T) {
 	pool := e.client.Transport.(*http.Transport).TLSClientConfig.RootCAs
 	dial := func(c *tls.Config) error {
 		c.RootCAs = pool
-		resp, err := (&http.Client{Transport: &http.Transport{TLSClientConfig: c}}).Get(e.ts.URL + "/adv")
+		resp, err := doRequest(t, &http.Client{Transport: &http.Transport{TLSClientConfig: c}}, http.MethodGet, e.ts.URL+"/adv", "", nil)
 		if err == nil {
-			resp.Body.Close()
+			closeBody(t, resp)
 		}
 		return err
 	}
 	if err := dial(&tls.Config{CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}}); err == nil {
 		t.Fatal("classical-only client completed the handshake")
 	}
-	if err := dial(&tls.Config{MaxVersion: tls.VersionTLS12}); err == nil {
+	if err := dial(&tls.Config{MaxVersion: tls.VersionTLS12}); err == nil { //nolint:gosec // a TLS 1.2 client the server must refuse
 		t.Fatal("TLS 1.2 client completed the handshake")
 	}
 	if err := dial(&tls.Config{CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024}}); err != nil {
@@ -221,7 +221,7 @@ func TestHybridRotatedKEMKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := e.srv.opts.Keys.KEMThumbprint()
-	if err := os.Rename(filepath.Join(e.keys, old+kemSuffix), filepath.Join(e.keys, "."+old+kemSuffix)); err != nil {
+	if err = os.Rename(filepath.Join(e.keys, old+kemSuffix), filepath.Join(e.keys, "."+old+kemSuffix)); err != nil {
 		t.Fatal(err)
 	}
 	keys, created, err := LoadKeyDir(e.keys)

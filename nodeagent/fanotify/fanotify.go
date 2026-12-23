@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"sync"
 
@@ -30,7 +31,7 @@ func (e Event) Key() (dev, ino uint64, err error) {
 	if err := unix.Fstat(e.Fd, &st); err != nil {
 		return 0, 0, err
 	}
-	return uint64(st.Dev), st.Ino, nil
+	return st.Dev, st.Ino, nil
 }
 
 type Handler func(Event)
@@ -58,8 +59,7 @@ func New(log *slog.Logger) (*Notifier, error) {
 	}
 	var p [2]int
 	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		unix.Close(fd)
-		return nil, fmt.Errorf("pipe2: %w", err)
+		return nil, errors.Join(fmt.Errorf("pipe2: %w", err), unix.Close(fd))
 	}
 	return &Notifier{fd: fd, wakeR: p[0], wakeW: p[1], log: log, done: make(chan struct{})}, nil
 }
@@ -88,7 +88,11 @@ func (n *Notifier) Run(h Handler) error {
 	n.mu.Unlock()
 	defer close(n.done)
 	buf := make([]byte, 256*metadataSize)
-	fds := []unix.PollFd{{Fd: int32(n.fd), Events: unix.POLLIN}, {Fd: int32(n.wakeR), Events: unix.POLLIN}}
+	fd, wakeR := n.fd, n.wakeR
+	if fd < 0 || fd > math.MaxInt32 || wakeR < 0 || wakeR > math.MaxInt32 {
+		return fmt.Errorf("fanotify descriptors %d and %d are out of range", fd, wakeR)
+	}
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}, {Fd: int32(wakeR), Events: unix.POLLIN}}
 	for {
 		fds[0].Revents, fds[1].Revents = 0, 0
 		if _, err := unix.Poll(fds, -1); err != nil {
@@ -140,7 +144,9 @@ func (n *Notifier) parse(b []byte, h Handler) error {
 		}
 		ev := Event{Fd: int(m.Fd), Pid: m.Pid, Mask: m.Mask}
 		if m.Mask&unix.FAN_OPEN_PERM == 0 {
-			unix.Close(ev.Fd)
+			if err := unix.Close(ev.Fd); err != nil {
+				n.log.Error("close fanotify event fd", "pid", ev.Pid, "err", err)
+			}
 			continue
 		}
 		n.inflight.Add(1)
@@ -163,9 +169,18 @@ func Serve(ev Event, h Handler, respond func(Event, uint32), log *slog.Logger) {
 }
 
 func (n *Notifier) respond(ev Event, response uint32) {
-	defer unix.Close(ev.Fd)
+	defer func() {
+		if err := unix.Close(ev.Fd); err != nil {
+			n.log.Error("close fanotify event fd", "pid", ev.Pid, "err", err)
+		}
+	}()
+	fd := ev.Fd
+	if fd < 0 || fd > math.MaxInt32 {
+		n.log.Error("fanotify event fd out of range", "pid", ev.Pid, "fd", fd)
+		return
+	}
 	var buf bytes.Buffer
-	if err := binary.Write(&buf, binary.NativeEndian, unix.FanotifyResponse{Fd: int32(ev.Fd), Response: response}); err != nil {
+	if err := binary.Write(&buf, binary.NativeEndian, unix.FanotifyResponse{Fd: int32(fd), Response: response}); err != nil {
 		n.log.Error("encode fanotify response", "err", err)
 		return
 	}
@@ -191,7 +206,9 @@ func (n *Notifier) Close() error {
 	running := n.running
 	n.mu.Unlock()
 	if running {
-		unix.Write(n.wakeW, []byte{0})
+		if _, err := unix.Write(n.wakeW, []byte{0}); err != nil && !errors.Is(err, unix.EAGAIN) {
+			n.log.Error("wake fanotify loop", "err", err)
+		}
 		<-n.done
 	}
 	n.inflight.Wait()

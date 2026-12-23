@@ -75,7 +75,7 @@ func newTangSlot(s tangSetup) (api.Slot, error) {
 // while servers with an entry keep their own settings.
 func tangConfig(s tangSetup) (tangslot.Config, error) {
 	cfg := s.Config
-	var servers []tangslot.ServerTLS
+	servers := make([]tangslot.ServerTLS, 0, len(s.Servers))
 	for _, srv := range s.Servers {
 		servers = append(servers, tangslot.ServerTLS{
 			URL: srv.URL, CA: srv.CA, ServerCertSHA256: srv.ServerCertSHA256, Cert: srv.Cert, Key: srv.Key,
@@ -212,7 +212,7 @@ type Deps struct {
 }
 
 func (d *Deps) Close() error {
-	var errs []error
+	errs := make([]error, 0, len(d.closers))
 	for _, c := range d.closers {
 		errs = append(errs, c())
 	}
@@ -260,30 +260,27 @@ func build(ctx context.Context, cfg *kmsplugin.Config, log *slog.Logger, b backe
 	add(api.SlotTypeAWSKMS, s, err)
 
 	if c := cfg.GCPKMS; c != nil {
-		if err := setEnv(b.setenv, map[string]string{"GOOGLE_APPLICATION_CREDENTIALS": c.CredentialsFile}); err != nil {
-			d.Close()
-			return nil, err
+		if err = setEnv(b.setenv, map[string]string{"GOOGLE_APPLICATION_CREDENTIALS": c.CredentialsFile}); err != nil {
+			return nil, errors.Join(err, d.Close())
 		}
-		s, err := b.gcpKMS(ctx)
+		s, err = b.gcpKMS(ctx)
 		add(api.SlotTypeGCPKMS, s, err)
 	}
 	if c := cfg.AzureKV; c != nil {
-		if err := setEnv(b.setenv, map[string]string{
+		if err = setEnv(b.setenv, map[string]string{
 			"AZURE_TENANT_ID":            c.TenantID,
 			"AZURE_CLIENT_ID":            c.ClientID,
 			"AZURE_FEDERATED_TOKEN_FILE": c.FederatedTokenFile,
 		}); err != nil {
-			d.Close()
-			return nil, err
+			return nil, errors.Join(err, d.Close())
 		}
-		s, err := b.azureKV(ctx)
+		s, err = b.azureKV(ctx)
 		add(api.SlotTypeAzureKV, s, err)
 	}
 
 	roots, err := tangCARoots(cfg.Tang.CAFile)
 	if err != nil {
-		d.Close()
-		return nil, err
+		return nil, errors.Join(err, d.Close())
 	}
 	ts, err := b.tang(tangSetup{
 		Config:  tangslot.Config{HTTPClient: &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}, Attester: attester, Wait: cfg.Tang.Wait.Duration},
@@ -297,16 +294,14 @@ func build(ctx context.Context, cfg *kmsplugin.Config, log *slog.Logger, b backe
 	switch cfg.GenerationStore {
 	case kmsplugin.GenerationStoreTPMNV:
 		if t == nil {
-			d.Close()
-			return nil, errors.New("generationStore tpm-nv needs the TPM, which did not open")
+			return nil, errors.Join(errors.New("generationStore tpm-nv needs the TPM, which did not open"), d.Close())
 		}
 		d.Generations = t.GenerationStore(cfg.TPM.NVIndex)
 	default:
 		d.Generations = b.fileGen(filepath.Join(cfg.StateDir, generationFile))
 	}
 	if d.Generations == nil {
-		d.Close()
-		return nil, fmt.Errorf("generation store %q is not available", cfg.GenerationStore)
+		return nil, errors.Join(fmt.Errorf("generation store %q is not available", cfg.GenerationStore), d.Close())
 	}
 	d.Keyring = NewKeyring(d.Slots)
 	return d, nil
@@ -328,7 +323,7 @@ func tangCARoots(caFile string) (*x509.CertPool, error) {
 	if caFile == "" {
 		return nil, nil
 	}
-	b, err := os.ReadFile(caFile)
+	b, err := os.ReadFile(filepath.Clean(caFile))
 	if err != nil {
 		return nil, fmt.Errorf("tang.caFile: %w", err)
 	}

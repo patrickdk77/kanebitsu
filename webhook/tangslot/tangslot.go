@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -61,6 +62,8 @@ const (
 
 	AttestTPM  = "tpm"
 	AttestNone = "none"
+
+	schemeHTTPS = "https"
 )
 
 var errNotFound = errors.New("not found")
@@ -178,7 +181,7 @@ func serverKey(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("tang server url %q: %w", raw, err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if u.Scheme != "http" && u.Scheme != schemeHTTPS {
 		return "", fmt.Errorf("tang server url %q: scheme must be http or https", raw)
 	}
 	if u.Hostname() == "" {
@@ -192,7 +195,7 @@ func hostKey(u *url.URL) string {
 	port := u.Port()
 	if port == "" {
 		port = "80"
-		if scheme == "https" {
+		if scheme == schemeHTTPS {
 			port = "443"
 		}
 	}
@@ -229,7 +232,7 @@ func (s ServerTLS) TLSConfig(base *tls.Config) (*tls.Config, error) {
 			return nil, fmt.Errorf("tang server %s: %w", s.URL, err)
 		}
 	}
-	c.InsecureSkipVerify = s.CA == ""
+	c.InsecureSkipVerify = s.CA == "" //nolint:gosec // pin-only TLS has no CA to verify against; VerifyConnection checks the pin
 	c = pqtls.Apply(c)
 	if pin != nil {
 		next := c.VerifyConnection
@@ -378,7 +381,11 @@ func (s *slot) Wrap(ctx context.Context, req api.SlotRequest, secret []byte, op 
 	if err != nil {
 		return nil, err
 	}
-	obj, err := enc.Encrypt(frame(aad, secret))
+	framed, err := frame(aad, secret)
+	if err != nil {
+		return nil, err
+	}
+	obj, err := enc.Encrypt(framed)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +428,11 @@ func (s *slot) hybridRecipient(ctx context.Context, p *params, server *ecdsa.Pub
 	if err != nil {
 		return jose.Recipient{}, err
 	}
-	key, err := tang.HybridKey(tang.DeriveECDHES(z, string(jose.A256GCM), nil, nil, keySize), shared)
+	ecdhKey, err := tang.DeriveECDHES(z, string(jose.A256GCM), nil, nil, keySize)
+	if err != nil {
+		return jose.Recipient{}, err
+	}
+	key, err := tang.HybridKey(ecdhKey, shared)
 	if err != nil {
 		return jose.Recipient{}, err
 	}
@@ -465,8 +476,8 @@ func (s *slot) Unwrap(ctx context.Context, req api.SlotRequest, wrapped []byte, 
 		if hdr.Kanebitsu == nil || hdr.Kanebitsu.KEM != p.kem {
 			return nil, errors.New("tang slot: wrapped kem thumbprint does not match the kem param")
 		}
-		ct, err := base64.RawURLEncoding.DecodeString(hdr.Kanebitsu.KEMCT)
-		if err != nil || len(ct) != mlkem.CiphertextSize768 {
+		ct, derr := base64.RawURLEncoding.DecodeString(hdr.Kanebitsu.KEMCT)
+		if derr != nil || len(ct) != mlkem.CiphertextSize768 {
 			return nil, errors.New("tang slot: bad ML-KEM ciphertext")
 		}
 		kemHeader = tang.FormatKEMHeader(p.kem, ct)
@@ -530,19 +541,22 @@ func (s *slot) Unwrap(ctx context.Context, req api.SlotRequest, wrapped []byte, 
 	if err != nil {
 		return nil, err
 	}
-	key := tang.DeriveECDHES(z, hdr.Enc, apu, apv, keySize)
+	key, err := tang.DeriveECDHES(z, hdr.Enc, apu, apv, keySize)
+	if err != nil {
+		return nil, err
+	}
 	var pt []byte
 	if version == versionHybrid {
-		shared, err := base64.RawURLEncoding.DecodeString(respHdr.Get(api.WebhookHeaderKEM))
-		if err != nil || len(shared) != mlkem.SharedKeySize {
+		shared, serr := base64.RawURLEncoding.DecodeString(respHdr.Get(api.WebhookHeaderKEM))
+		if serr != nil || len(shared) != mlkem.SharedKeySize {
 			return nil, fmt.Errorf("tang slot: %s returned no ML-KEM secret", p.base)
 		}
-		if key, err = tang.HybridKey(key, shared); err != nil {
-			return nil, err
+		if key, serr = tang.HybridKey(key, shared); serr != nil {
+			return nil, serr
 		}
-		pt, err = obj.Decrypt(key)
-		if err != nil {
-			return nil, fmt.Errorf("tang slot: %w", err)
+		pt, serr = obj.Decrypt(key)
+		if serr != nil {
+			return nil, fmt.Errorf("tang slot: %w", serr)
 		}
 	} else if pt, err = obj.Decrypt(cekKey(key)); err != nil {
 		return nil, fmt.Errorf("tang slot: %w", err)
@@ -614,26 +628,26 @@ func (s *slot) recover(ctx context.Context, p *params, kid string, body []byte, 
 	}
 	var unlock string
 	if p.attest == AttestTPM {
-		nonce, err := challenge(ctx, s.client, p.base)
-		if err != nil {
-			return nil, nil, err
+		nonce, cerr := challenge(ctx, s.client, p.base)
+		if cerr != nil {
+			return nil, nil, cerr
 		}
 		uc := api.UnlockContext{Cluster: req.Cluster, Node: s.att.Node(), KeyID: req.KeyID, SlotID: req.SlotID}
 		if rl != nil {
 			uc.Operator = rl.operator
 		}
-		ucJSON, err := json.Marshal(uc)
-		if err != nil {
-			return nil, nil, err
+		ucJSON, cerr := json.Marshal(uc)
+		if cerr != nil {
+			return nil, nil, cerr
 		}
 		unlock = base64.StdEncoding.EncodeToString(ucJSON)
-		att, err := s.att.Attest(ctx, AttestationData(nonce, unlock, body))
-		if err != nil {
-			return nil, nil, fmt.Errorf("tang slot: attest: %w", err)
+		att, cerr := s.att.Attest(ctx, AttestationData(nonce, unlock, body))
+		if cerr != nil {
+			return nil, nil, fmt.Errorf("tang slot: attest: %w", cerr)
 		}
-		attJSON, err := json.Marshal(att)
-		if err != nil {
-			return nil, nil, err
+		attJSON, cerr := json.Marshal(att)
+		if cerr != nil {
+			return nil, nil, cerr
 		}
 		hreq.Header.Set(api.WebhookHeaderNonce, base64.StdEncoding.EncodeToString(nonce))
 		hreq.Header.Set(api.WebhookHeaderUnlock, unlock)
@@ -646,7 +660,7 @@ func (s *slot) recover(ctx context.Context, p *params, kid string, body []byte, 
 	if h := hdr.Get(api.WebhookHeaderInputs); h != "" {
 		inputs, err := tang.ParseInputsHeader(h)
 		if err != nil {
-			return nil, nil, fmt.Errorf("tang slot: bad %s header from %s: %v", api.WebhookHeaderInputs, p.base, err)
+			return nil, nil, fmt.Errorf("tang slot: bad %s header from %s: %w", api.WebhookHeaderInputs, p.base, err)
 		}
 		rl.deliver(tang.RequestHash(unlock, body), inputs)
 	}
@@ -707,18 +721,20 @@ func fetchKEM(ctx context.Context, client *http.Client, base string) (*mlkem.Enc
 	return tang.ParseKEMPublic(b)
 }
 
-func do(client *http.Client, req *http.Request) ([]byte, http.Header, error) {
+func do(client *http.Client, req *http.Request) (_ []byte, _ http.Header, err error) {
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", api.ErrUnavailable, err)
+		return nil, nil, fmt.Errorf("%w: %w", api.ErrUnavailable, err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	where := req.Method + " " + req.URL.Redacted()
 	switch {
 	case resp.StatusCode == http.StatusOK:
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %s: %v", api.ErrUnavailable, where, err)
+			return nil, nil, fmt.Errorf("%w: %s: %w", api.ErrUnavailable, where, err)
 		}
 		return b, resp.Header, nil
 	case resp.StatusCode == http.StatusForbidden:
@@ -741,10 +757,14 @@ func message(b []byte) string {
 	return s
 }
 
-func frame(aad, secret []byte) []byte {
-	out := binary.BigEndian.AppendUint16(nil, uint16(len(aad)))
+func frame(aad, secret []byte) ([]byte, error) {
+	n := len(aad)
+	if n > math.MaxUint16 {
+		return nil, errors.New("tang slot: AAD too long")
+	}
+	out := binary.BigEndian.AppendUint16(nil, uint16(n))
 	out = append(out, aad...)
-	return append(out, secret...)
+	return append(out, secret...), nil
 }
 
 func unframe(pt, aad []byte) ([]byte, error) {
@@ -777,7 +797,7 @@ func BaseURL(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("tang url: %w", err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if u.Scheme != "http" && u.Scheme != schemeHTTPS {
 		return "", fmt.Errorf("tang url %q: scheme must be http or https", raw)
 	}
 	u.RawQuery = ""

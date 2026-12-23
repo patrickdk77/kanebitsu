@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -39,7 +40,11 @@ func (f *fakeSlot) Wrap(_ context.Context, req api.SlotRequest, secret []byte, o
 		tag = h[:]
 	}
 	aad := req.AAD()
-	out := binary.BigEndian.AppendUint16(nil, uint16(len(aad)))
+	n := len(aad)
+	if n > math.MaxUint16 {
+		return nil, errors.New("aad too long")
+	}
+	out := binary.BigEndian.AppendUint16(nil, uint16(n))
 	out = append(out, aad...)
 	out = append(out, tag...)
 	return append(out, secret...), nil
@@ -59,10 +64,10 @@ func fakeOpen(req api.SlotRequest, wrapped []byte, tagLen int) ([]byte, error) {
 func (f *fakeSlot) Unwrap(_ context.Context, req api.SlotRequest, wrapped []byte, op *api.OperatorInput) ([]byte, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, req.SlotID)
-	err := f.fail[req.SlotID]
+	failErr := f.fail[req.SlotID]
 	f.mu.Unlock()
-	if err != nil {
-		return nil, err
+	if failErr != nil {
+		return nil, failErr
 	}
 	switch f.typ {
 	case api.SlotTypeTPM:
@@ -298,7 +303,7 @@ func TestUnlockNestedGroups(t *testing.T) {
 	if !errors.As(err, &ue) {
 		t.Fatalf("got %v", err)
 	}
-	var pending []string
+	pending := make([]string, 0, len(ue.Pending))
 	for _, p := range ue.Pending {
 		pending = append(pending, p.SlotID)
 		if len(p.Wrapped) == 0 || p.KeyID != e.ID || p.Type != "age" {
@@ -330,7 +335,7 @@ func TestUnlockNestedGroups(t *testing.T) {
 func TestUnlockOperatorRequired(t *testing.T) {
 	reg := newFakeReg("m1")
 	nodes := testNodes("m1")
-	p, _ := ParsePolicy("2 of [tpm:m1, password:admin, age:age1x]")
+	p, _ := ParsePolicy("2 of [tpm:m1, password:admin, age:age1pq1x]")
 	if _, _, err := NewKey(context.Background(), reg.SlotRegistry, "c1", nodes, p, nil); !errors.Is(err, api.ErrOperatorRequired) {
 		t.Fatalf("NewKey without a passphrase: %v", err)
 	}
@@ -379,7 +384,7 @@ func TestUnlockCheckMismatch(t *testing.T) {
 
 func TestUnlockWrongOperatorSecret(t *testing.T) {
 	reg := newFakeReg("m9")
-	_, e := mustNewKey(t, reg.SlotRegistry, "1 of [2 of [age:age1a, age:age1b, tpm:m1], age:age1c]", testNodes("m1"), nil)
+	_, e := mustNewKey(t, reg.SlotRegistry, "1 of [2 of [age:age1pq1a, age:age1pq1b, tpm:m1], age:age1pq1c]", testNodes("m1"), nil)
 	wrong := scalarBytes(randomScalar())
 	ops := map[string]*api.OperatorInput{
 		"age-0": {Secret: wrong},
@@ -447,7 +452,7 @@ func TestAddSlotUnderUnvisitedGroup(t *testing.T) {
 	}
 	before := FormatPolicy(e.Policy)
 	wrappedBefore := bytes.Clone(findSlot(t, e, "awskms-1").Wrapped)
-	if err := u.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes, &e, "r.1", SlotSpec{Type: "awskms", Params: map[string]string{"keyArn": "d"}}, nil); err != nil {
+	if err = u.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes, &e, "r.1", SlotSpec{Type: "awskms", Params: map[string]string{"keyArn": "d"}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := FormatPolicy(e.Policy); got != "1 of [tpm:m1, 2 of [awskms:a, awskms:b, awskms:c, awskms:d]]" {
@@ -460,7 +465,7 @@ func TestAddSlotUnderUnvisitedGroup(t *testing.T) {
 	if !bytes.Equal(wrappedBefore, findSlot(t, e, "awskms-1").Wrapped) {
 		t.Fatal("existing share changed")
 	}
-	if err := ValidatePolicy(&e); err != nil {
+	if err = ValidatePolicy(&e); err != nil {
 		t.Fatal(err)
 	}
 
@@ -476,10 +481,10 @@ func TestAddSlotUnderUnvisitedGroup(t *testing.T) {
 		t.Fatalf("used %v", got)
 	}
 
-	if err := u2.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes, &e, "r.1", SlotSpec{Type: "awskms", Params: map[string]string{"keyArn": "e"}}, nil); err != nil {
+	if err = u2.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes, &e, "r.1", SlotSpec{Type: "awskms", Params: map[string]string{"keyArn": "e"}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := nk.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes, &e, "r.1", SlotSpec{Type: "awskms", Params: map[string]string{"keyArn": "f"}}, nil); err != nil {
+	if err = nk.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes, &e, "r.1", SlotSpec{Type: "awskms", Params: map[string]string{"keyArn": "f"}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"awskms-0", "awskms-1", "awskms-2", "awskms-3"} {
@@ -506,11 +511,11 @@ func TestAddSlotNestedThresholdOne(t *testing.T) {
 	if got := u.Report().Used; !reflect.DeepEqual(got, []string{"awskms-0"}) {
 		t.Fatalf("used %v", got)
 	}
-	if err := u.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes[:2], &e, "r.0.0", SlotSpec{Type: "tpm", Name: "m3"}, nil); err == nil {
+	if err = u.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes[:2], &e, "r.0.0", SlotSpec{Type: "tpm", Name: "m3"}, nil); err == nil {
 		t.Fatal("tpm slot for a node missing from the record accepted")
 	}
 	spec, _ := ParseSlot("tpm:m3")
-	if err := u.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes, &e, "r.0.0", *spec, nil); err != nil {
+	if err = u.AddSlot(context.Background(), reg.SlotRegistry, "c1", nodes, &e, "r.0.0", *spec, nil); err != nil {
 		t.Fatal(err)
 	}
 	if s := findSlot(t, e, "tpm-m3"); s.Params["pub"] != "pub-m3" {
@@ -767,7 +772,7 @@ func TestArchiveRoundTrip(t *testing.T) {
 	rec := testRecord(1, "", signerSet(1, newSSHSigner(t, "a")))
 	rec.Nodes = nodes
 	rec.Keys = []api.KeyEntry{activeE, archived}
-	if err := ValidateRecord(rec); err != nil {
+	if err = ValidateRecord(rec); err != nil {
 		t.Fatal(err)
 	}
 
@@ -853,9 +858,18 @@ func TestValidateRecord(t *testing.T) {
 
 func TestGroupPolyDerivation(t *testing.T) {
 	s := randomScalar()
-	a := groupPoly(s, "r.1", 3)
-	b := groupPoly(s, "r.1", 3)
-	c := groupPoly(s, "r.2", 3)
+	a, err := groupPoly(s, "r.1", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := groupPoly(s, "r.1", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := groupPoly(s, "r.2", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !a.Equal(b) {
 		t.Fatal("derivation is not deterministic")
 	}
@@ -865,7 +879,10 @@ func TestGroupPolyDerivation(t *testing.T) {
 	if !a.Secret().Equal(s) {
 		t.Fatal("constant term is not the group secret")
 	}
-	one := groupPoly(s, "r", 1)
+	one, err := groupPoly(s, "r", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !one.Eval(5).V.Equal(s) {
 		t.Fatal("t=1 share is not the secret")
 	}
@@ -890,7 +907,19 @@ func TestFileGenerationStore(t *testing.T) {
 	if g, err := again.Load(); err != nil || g != 7 {
 		t.Fatalf("reload: %d %v", g, err)
 	}
-	b, _ := os.ReadFile(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cerr := root.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
+	b, err := root.ReadFile("gen")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(b) != "7\n" {
 		t.Fatalf("file holds %q", b)
 	}
@@ -901,7 +930,9 @@ func TestFileGenerationStore(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("temp files left: %v", entries)
 	}
-	os.WriteFile(path, []byte("garbage"), 0o600)
+	if err = root.WriteFile("gen", []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := again.Load(); err == nil {
 		t.Fatal("corrupt file loaded")
 	}

@@ -26,7 +26,9 @@ func TestConfigAndFlags(t *testing.T) {
 	dir := isolate(t)
 	alice := newAdmin(t, "alice")
 	cfgDir := filepath.Join(dir, ".config", "kanebitsu")
-	os.MkdirAll(cfgDir, 0o700)
+	if ferr := os.MkdirAll(cfgDir, 0o700); ferr != nil {
+		t.Fatal(ferr)
+	}
 	cfg := `masters: [https://m1.example:7443, "https://m2.example:7443"]
 tls: {cert: ~/admin.crt, key: ~/admin.key, ca: /etc/ca.pem}
 webhook: {url: https://unlock.example, ca: ~/wh.pem}
@@ -38,7 +40,9 @@ bootstrapSigners:
   keys: [{id: alice, type: ssh, public: "` + alice.key.Public + `"}]
 identities: [~/age.txt]
 `
-	os.WriteFile(filepath.Join(cfgDir, "cli.yaml"), []byte(cfg), 0o600)
+	if ferr := os.WriteFile(filepath.Join(cfgDir, "cli.yaml"), []byte(cfg), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 
 	r := runCLI(t, Deps{}, "signer", "pubkey")
 	if r.code != 0 {
@@ -78,19 +82,25 @@ identities: [~/age.txt]
 	if !reflect.DeepEqual(c.Identities, []string{"/x", "/y"}) || c.Signer.SSH.KeyFile != bob.keyFile || c.Signer.ID != "bob" {
 		t.Fatalf("flags did not override: %+v %+v", c.Identities, c.Signer)
 	}
-	json.Unmarshal([]byte(r.out), &k)
+	if jerr := json.Unmarshal([]byte(r.out), &k); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if k.ID != "bob" || k.Public != bob.key.Public {
 		t.Fatalf("signer key %+v", k)
 	}
 
-	os.WriteFile(filepath.Join(cfgDir, "cli.yaml"), []byte("mastres: [x]\n"), 0o600)
+	if ferr := os.WriteFile(filepath.Join(cfgDir, "cli.yaml"), []byte("mastres: [x]\n"), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	if r := runCLI(t, Deps{}, "signer", "pubkey"); r.code == 0 || !strings.Contains(r.err, "mastres") {
 		t.Fatalf("unknown key accepted: %d %s", r.code, r.err)
 	}
 	if r := runCLI(t, Deps{}, "--config", filepath.Join(dir, "missing.yaml"), "signer", "pubkey"); r.code == 0 {
 		t.Fatal("missing explicit config accepted")
 	}
-	os.Remove(filepath.Join(cfgDir, "cli.yaml"))
+	if ferr := os.Remove(filepath.Join(cfgDir, "cli.yaml")); ferr != nil {
+		t.Fatal(ferr)
+	}
 	if r := runCLI(t, Deps{}, "signer", "pubkey"); r.code == 0 || !strings.Contains(r.err, "no signer configured") {
 		t.Fatalf("got %d %s", r.code, r.err)
 	}
@@ -223,7 +233,9 @@ func TestOutSignPushTwoOfThree(t *testing.T) {
 		t.Fatalf("pushes %d chain %d", pushes, len(p.chain))
 	}
 	var rec api.Record
-	json.Unmarshal(p.chain[1].Body, &rec)
+	if jerr := json.Unmarshal(p.chain[1].Body, &rec); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if len(rec.Signers.Keys) != 2 || rec.Generation != 2 {
 		t.Fatalf("pushed record %+v", rec)
 	}
@@ -261,7 +273,9 @@ func writeSignerSet(t *testing.T, ss api.SignerSet) string {
 	t.Helper()
 	data, _ := json.Marshal(ss)
 	path := filepath.Join(t.TempDir(), "signers.json")
-	os.WriteFile(path, data, 0o600)
+	if ferr := os.WriteFile(path, data, 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	return path
 }
 
@@ -362,10 +376,10 @@ func TestProposalChecksParent(t *testing.T) {
 	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case api.AdminPathChain:
-			writeJSON(w, api.ChainResponse{Chain: []api.SignedRecord{g}})
+			writeJSON(t, w, api.ChainResponse{Chain: []api.SignedRecord{g}})
 		case api.AdminPathPropose:
 			body, _ := json.Marshal(api.Record{Format: 1, Cluster: "prod", Generation: 2, Parent: "00", Signers: ss})
-			writeJSON(w, api.ProposeResponse{Signed: api.SignedRecord{Body: body}})
+			writeJSON(t, w, api.ProposeResponse{Signed: api.SignedRecord{Body: body}})
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			http.Error(w, "no", 500)
@@ -386,13 +400,15 @@ func TestActivateNeedsKeyOnEveryMaster(t *testing.T) {
 	g := genesis(t, ss, alice)
 	active, _ := recordKeys(t, g)
 	var rec api.Record
-	json.Unmarshal(g.Body, &rec)
+	if jerr := json.Unmarshal(g.Body, &rec); jerr != nil {
+		t.Fatal(jerr)
+	}
 	rec.Generation, rec.Parent = 2, fakeKeyring{}.BodyHash(g.Body)
 	added := newTestKey(t, "prod", rec.Nodes, "tpm:m1", api.KeyStaged)
 	rec.Keys = append(rec.Keys, added)
 	staged := added.ID
 	second := signedRecord(t, rec, alice)
-	var masters []*fakePlugin
+	masters := make([]*fakePlugin, 0, 3)
 	for _, n := range []string{"m1", "m2", "m3"} {
 		p := newFakePlugin(t, n, ss, g, second)
 		p.status.Keys = []api.KeyStatus{
@@ -448,7 +464,9 @@ func TestUnlockOperatorSlots(t *testing.T) {
 	g := genesis(t, ss, alice)
 	key, _ := recordKeys(t, g)
 	var rec api.Record
-	json.Unmarshal(g.Body, &rec)
+	if jerr := json.Unmarshal(g.Body, &rec); jerr != nil {
+		t.Fatal(jerr)
+	}
 	ageSlot := leafOf(keyByID(&rec, key), "age-0")
 	pending := []api.PendingSlot{
 		{KeyID: key, SlotID: "password-ops", Type: api.SlotTypePassword, Params: map[string]string{"name": "ops"}},
@@ -477,7 +495,7 @@ func TestUnlockOperatorSlots(t *testing.T) {
 			t.Errorf("identities %v", ids)
 		}
 		ageCalls = append(ageCalls, req)
-		if !bytes.Equal(wrapped, ageSlot.Wrapped) || req.Cluster != "prod" || req.KeyID != key || req.SlotID != "age-0" || req.Params["recipient"] != "age1testrecipient" {
+		if !bytes.Equal(wrapped, ageSlot.Wrapped) || req.Cluster != "prod" || req.KeyID != key || req.SlotID != "age-0" || req.Params["recipient"] != "age1pq1testrecipient" {
 			t.Errorf("age request %+v %q, want the slot from the verified record", req, wrapped)
 		}
 		return []byte("age-secret"), nil
@@ -688,14 +706,16 @@ func TestWebhookCommands(t *testing.T) {
 	wh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == api.WebhookPathPending:
-			writeJSON(w, []api.PendingUnlock{
+			writeJSON(t, w, []api.PendingUnlock{
 				{ID: "p-1", Context: api.UnlockContext{Cluster: "prod", Node: "m2", KeyID: "k1", SlotID: "tang-0"}, Attested: true, Received: now, Remote: "198.51.100.2:5555"},
 				{ID: "p-2", Context: api.UnlockContext{Cluster: "prod", Node: "m3", KeyID: "k1", SlotID: "tang-0"}, Received: recv, Signers: []string{"bob", "carol"}, RequestHash: strings.Repeat("2b", 32)},
 				{ID: "p-3", Context: api.UnlockContext{Cluster: "staging", Node: "s1", KeyID: "k1", SlotID: "tang-0"}, Attested: true, Received: now, RequestHash: strings.Repeat("3c", 32)},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == api.WebhookPathApprove:
 			var sa api.SignedApproval
-			json.NewDecoder(r.Body).Decode(&sa)
+			if jerr := json.NewDecoder(r.Body).Decode(&sa); jerr != nil {
+				t.Error(jerr)
+			}
 			got = append(got, sa)
 		default:
 			http.Error(w, "no", 404)
@@ -714,7 +734,9 @@ func TestWebhookCommands(t *testing.T) {
 		t.Fatalf("approve: %d %s, %d posts", r.code, r.err, len(got))
 	}
 	var ap api.Approval
-	json.Unmarshal(got[0].Body, &ap)
+	if jerr := json.Unmarshal(got[0].Body, &ap); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if ap.ID != "p-1" || ap.Decision != api.DecisionDeny || !ap.Expires.Equal(now.Add(5*time.Minute)) {
 		t.Fatalf("approval %+v", ap)
 	}
@@ -725,7 +747,9 @@ func TestWebhookCommands(t *testing.T) {
 		t.Fatalf("approval signature: %v", err)
 	}
 	r = runCLI(t, d, append(base, "webhook", "approve", "p-2")...)
-	json.Unmarshal(got[1].Body, &ap)
+	if jerr := json.Unmarshal(got[1].Body, &ap); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if r.code != 0 || ap.Decision != api.DecisionApprove || !ap.Expires.Equal(now.Add(10*time.Minute)) {
 		t.Fatalf("default approve: %s %+v", r.err, ap)
 	}
@@ -786,17 +810,19 @@ func TestWebhookApproveAcrossAdmins(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == api.WebhookPathPending:
 			if decided != "" {
-				writeJSON(w, []api.PendingUnlock{})
+				writeJSON(t, w, []api.PendingUnlock{})
 				return
 			}
 			p := api.PendingUnlock{ID: "p-7", Context: api.UnlockContext{Cluster: "prod", Node: "m2", KeyID: "k1", SlotID: "tang-0"}, Signers: signers}
 			if !hideStored {
 				p.Approval = stored
 			}
-			writeJSON(w, []api.PendingUnlock{p})
+			writeJSON(t, w, []api.PendingUnlock{p})
 		case r.Method == http.MethodPost && r.URL.Path == api.WebhookPathApprove:
 			var sa api.SignedApproval
-			json.NewDecoder(r.Body).Decode(&sa)
+			if jerr := json.NewDecoder(r.Body).Decode(&sa); jerr != nil {
+				t.Error(jerr)
+			}
 			posts = append(posts, sa)
 			if stored == nil {
 				stored = sa.Body
@@ -813,9 +839,11 @@ func TestWebhookApproveAcrossAdmins(t *testing.T) {
 			}
 			if len(signers) >= ss.Threshold {
 				var ap api.Approval
-				json.Unmarshal(sa.Body, &ap)
+				if jerr := json.Unmarshal(sa.Body, &ap); jerr != nil {
+					t.Error(jerr)
+				}
 				decided = ap.Decision
-				writeJSON(w, map[string]string{})
+				writeJSON(t, w, map[string]string{})
 				return
 			}
 			w.WriteHeader(http.StatusAccepted)
@@ -913,7 +941,9 @@ func TestSignerPubkeyCloud(t *testing.T) {
 			t.Fatalf("%v: %s", c.args, r.err)
 		}
 		var k api.SignerKey
-		json.Unmarshal([]byte(r.out), &k)
+		if jerr := json.Unmarshal([]byte(r.out), &k); jerr != nil {
+			t.Fatal(jerr)
+		}
 		if k != c.want {
 			t.Errorf("%v: got %+v, want %+v", c.args, k, c.want)
 		}
@@ -923,12 +953,18 @@ func TestSignerPubkeyCloud(t *testing.T) {
 	}
 
 	dir := isolate(t)
-	os.MkdirAll(filepath.Join(dir, ".config", "kanebitsu"), 0o700)
-	os.WriteFile(filepath.Join(dir, ".config", "kanebitsu", "cli.yaml"), []byte(
-		"signer:\n  gcpkms: {keyName: "+gcp+", alg: EC_SIGN_P384_SHA384}\n"), 0o600)
+	if ferr := os.MkdirAll(filepath.Join(dir, ".config", "kanebitsu"), 0o700); ferr != nil {
+		t.Fatal(ferr)
+	}
+	if ferr := os.WriteFile(filepath.Join(dir, ".config", "kanebitsu", "cli.yaml"), []byte(
+		"signer:\n  gcpkms: {keyName: "+gcp+", alg: EC_SIGN_P384_SHA384}\n"), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	r := runCLI(t, d, "signer", "pubkey")
 	var k api.SignerKey
-	json.Unmarshal([]byte(r.out), &k)
+	if jerr := json.Unmarshal([]byte(r.out), &k); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if r.code != 0 || k.Type != api.SignerTypeGCPKMS || k.Alg != "EC_SIGN_P384_SHA384" || k.KeyName != gcp {
 		t.Fatalf("gcpkms from config: %s %+v", r.err, k)
 	}
@@ -956,7 +992,9 @@ func TestMLDSASigner(t *testing.T) {
 		t.Fatalf("pubkey: %s", r.err)
 	}
 	var k api.SignerKey
-	json.Unmarshal([]byte(r.out), &k)
+	if jerr := json.Unmarshal([]byte(r.out), &k); jerr != nil {
+		t.Fatal(jerr)
+	}
 	want := api.SignerKey{ID: Fingerprint(pub), Type: api.SignerTypeMLDSA, Public: base64.StdEncoding.EncodeToString(pub), Alg: "ML-DSA-65"}
 	if k != want || gotFile != filepath.Join(dir, "admin.mldsa") || gotID != "" {
 		t.Fatalf("got %+v from %q, want %+v", k, gotFile, want)
@@ -965,10 +1003,16 @@ func TestMLDSASigner(t *testing.T) {
 		t.Fatalf("default id %q", k.ID)
 	}
 
-	os.MkdirAll(filepath.Join(dir, ".config", "kanebitsu"), 0o700)
-	os.WriteFile(filepath.Join(dir, ".config", "kanebitsu", "cli.yaml"), []byte("signer:\n  id: alice-pq\n  mldsa: {keyFile: /keys/a}\n"), 0o600)
+	if ferr := os.MkdirAll(filepath.Join(dir, ".config", "kanebitsu"), 0o700); ferr != nil {
+		t.Fatal(ferr)
+	}
+	if ferr := os.WriteFile(filepath.Join(dir, ".config", "kanebitsu", "cli.yaml"), []byte("signer:\n  id: alice-pq\n  mldsa: {keyFile: /keys/a}\n"), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	r = runCLI(t, d, "signer", "pubkey")
-	json.Unmarshal([]byte(r.out), &k)
+	if jerr := json.Unmarshal([]byte(r.out), &k); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if r.code != 0 || k.ID != "alice-pq" || gotID != "alice-pq" || gotFile != "/keys/a" {
 		t.Fatalf("mldsa from config: %s %+v", r.err, k)
 	}
@@ -1020,7 +1064,9 @@ func TestSignerKeygen(t *testing.T) {
 		t.Fatalf("keygen: %d %s %q", r.code, r.err, gotPath)
 	}
 	var k api.SignerKey
-	json.Unmarshal([]byte(r.out), &k)
+	if jerr := json.Unmarshal([]byte(r.out), &k); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if k != (api.SignerKey{ID: "bob-pq", Type: api.SignerTypeMLDSA, Public: base64.StdEncoding.EncodeToString(pub), Alg: "ML-DSA-65"}) {
 		t.Fatalf("key %+v", k)
 	}
@@ -1034,7 +1080,9 @@ func TestSignerKeygen(t *testing.T) {
 		t.Fatalf("ssh keygen: %d %s", r.code, r.err)
 	}
 	r = runCLI(t, d, "signer", "keygen", "--type", "MLDSA", "--out", filepath.Join(dir, "y"))
-	json.Unmarshal([]byte(r.out), &k)
+	if jerr := json.Unmarshal([]byte(r.out), &k); jerr != nil {
+		t.Fatal(jerr)
+	}
 	if r.code != 0 || k.ID != Fingerprint(pub) {
 		t.Fatalf("default id: %d %s %+v", r.code, r.err, k)
 	}

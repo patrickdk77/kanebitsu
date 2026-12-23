@@ -11,10 +11,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -53,7 +55,7 @@ func (w *relayWebhook) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	defer w.mu.Unlock()
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == api.WebhookPathPending:
-		writeJSON(rw, w.pending)
+		writeJSON(w.t, rw, w.pending)
 	case r.Method == http.MethodPost && r.URL.Path == api.WebhookPathApprove:
 		var sa api.SignedApproval
 		if err := json.NewDecoder(r.Body).Decode(&sa); err != nil {
@@ -99,14 +101,22 @@ func simulatedNode(t *testing.T, dir, name string) (*tpm.TPM, api.NodeInfo) {
 	t.Helper()
 	sim, err := simulator.Get()
 	if err != nil {
-		t.Fatalf("start simulator: %v", err)
+		t.Skipf("TPM simulator unavailable: %v", err)
 	}
-	t.Cleanup(func() { sim.Close() })
+	t.Cleanup(func() {
+		if cerr := sim.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
 	node, err := tpm.OpenTransport(tpm.Config{StateDir: filepath.Join(dir, name), Node: name}, transport.FromReadWriter(sim))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { node.Close() })
+	t.Cleanup(func() {
+		if cerr := node.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
 	info, err := node.NodeInfo()
 	if err != nil || info.TPMKEMPub == "" {
 		t.Fatalf("node info %+v: %v", info, err)
@@ -124,10 +134,17 @@ func TestWebhookRelaySealsToTheNodeTPM(t *testing.T) {
 		t.Fatal(err)
 	}
 	idFile := filepath.Join(dir, "admin.age")
-	os.WriteFile(idFile, []byte(id.String()+"\n"), 0o600)
-	other, _ := age.GenerateX25519Identity()
+	if ferr := os.WriteFile(idFile, []byte(id.String()+"\n"), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
+	other, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
 	otherFile := filepath.Join(dir, "other.age")
-	os.WriteFile(otherFile, []byte(other.String()+"\n"), 0o600)
+	if ferr := os.WriteFile(otherFile, []byte(other.String()+"\n"), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 
 	alice := newAdmin(t, "alice")
 	ss := signerSet(1, alice)
@@ -176,7 +193,7 @@ func TestWebhookRelaySealsToTheNodeTPM(t *testing.T) {
 	if len(posts) != 1 || len(posts[0].Signatures) != 1 || len(posts[0].Inputs) != 1 || posts[0].Inputs[0].SlotID != ageID {
 		t.Fatalf("posts %+v", posts)
 	}
-	if err := sshsigner.Verify(alice.key.Public, api.NamespaceApproval, posts[0].Body, posts[0].Signatures[0].Sig); err != nil {
+	if err = sshsigner.Verify(alice.key.Public, api.NamespaceApproval, posts[0].Body, posts[0].Signatures[0].Sig); err != nil {
 		t.Fatalf("approval signature: %v", err)
 	}
 	sealed := posts[0].Inputs[0].Sealed
@@ -293,6 +310,84 @@ func TestWebhookRelaySealsPasswordToTheNodeTPM(t *testing.T) {
 	}
 }
 
+var errStdoutFull = errors.New("no space left on device")
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errStdoutFull }
+
+func TestUnlockFinishesWhenStdoutFails(t *testing.T) {
+	isolate(t)
+	alice := newAdmin(t, "alice")
+	ss := signerSet(1, alice)
+	trustSigners(t, ss)
+	g := genesis(t, ss, alice)
+	key, _ := recordKeys(t, g)
+	mk := func(node string) *fakePlugin {
+		p := newFakePlugin(t, node, ss, g)
+		p.status.Keys = []api.KeyStatus{{ID: key, State: api.KeyActive}}
+		p.status.Pending = []api.PendingSlot{{KeyID: key, SlotID: "password-ops", Type: api.SlotTypePassword, Params: map[string]string{"name": "ops"}}}
+		p.onUnlock = func(f *fakePlugin, _ api.UnlockRequest) {
+			f.status.Keys[0].Loaded = true
+			f.status.Keys[0].UnlockedVia = []string{"password-ops"}
+			f.status.Pending = nil
+		}
+		return p
+	}
+	m1, m2 := mk("m1"), mk("m2")
+	a := New(Deps{Stdout: failingWriter{}, Stderr: io.Discard, Keyring: fakeKeyring{}, Prompt: &fakePrompt{answers: []string{"hunter2"}}})
+	err := a.Run(context.Background(), []string{"--master", m1.url, "--master", m2.url, "unlock"})
+	if !errors.Is(err, errStdoutFull) {
+		t.Fatalf("unlock returned %v, want the stdout write error", err)
+	}
+	for _, m := range []*fakePlugin{m1, m2} {
+		if len(m.unlocks) != 1 || m.unlocks[0].SlotID != "password-ops" {
+			t.Fatalf("%s: unlocks %+v, want the passphrase sent", m.node, m.unlocks)
+		}
+	}
+}
+
+func TestWebhookApprovePostsWhenStdoutFails(t *testing.T) {
+	dir := isolate(t)
+	ctx := context.Background()
+	_, m2 := simulatedNode(t, dir, "m2")
+
+	alice := newAdmin(t, "alice")
+	ss := signerSet(1, alice)
+	nodes := []api.NodeInfo{{Name: "m1", TPMWrapPub: "w1", TPMAKPub: "a1"}, m2}
+	reg := api.SlotRegistry{api.SlotTypeTang: testSlot(api.SlotTypeTang), api.SlotTypePassword: soft.NewPasswordSlot()}
+	spec, err := keyring.ParsePolicy("2 of [tang:https://unlock.example/?thp=abc, password:ops, password:dr]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const passphrase = "correct horse battery staple"
+	u, entry, err := keyring.NewKey(ctx, reg, "prod", nodes, spec, map[string]*api.OperatorInput{"ops": {Passphrase: []byte(passphrase)}, "dr": {Passphrase: []byte(passphrase)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Wipe()
+	entry.State = api.KeyActive
+	ops, dr := entry.Policy.Children[1].Slot, entry.Policy.Children[2].Slot
+	rec := api.Record{Format: api.RecordFormat, Cluster: "prod", Generation: 1, Signers: ss, Nodes: nodes, Keys: []api.KeyEntry{entry}}
+	master := newFakePlugin(t, "m1", ss, signedRecord(t, rec, alice))
+
+	uc := api.UnlockContext{Cluster: "prod", Node: "m2", KeyID: entry.ID, SlotID: "tang-0", Operator: []string{ops.ID, dr.ID}}
+	hash := fakeTangRequest(t, uc)
+	wh := newRelayWebhook(t, api.PendingUnlock{ID: "p-1", Context: uc, Attested: true, RequestHash: hash})
+
+	a := New(Deps{Stdout: failingWriter{}, Stderr: io.Discard, Keyring: realKeyring{}, Prompt: &fakePrompt{answers: []string{passphrase}}})
+	err = a.Run(ctx, []string{"--master", master.url, "--webhook", wh.srv.URL,
+		"--bootstrap-signers", writeSignerSet(t, ss), "--signer-ssh-key-file", alice.keyFile, "--signer-id", "alice",
+		"webhook", "approve", "p-1", "--password-slot", ops.ID})
+	if !errors.Is(err, errStdoutFull) {
+		t.Fatalf("approve returned %v, want the stdout write error", err)
+	}
+	posts, _ := wh.state()
+	if len(posts) != 1 || len(posts[0].Inputs) != 1 || posts[0].Inputs[0].SlotID != ops.ID {
+		t.Fatalf("posts %+v, want one approval carrying the %s input", posts, ops.ID)
+	}
+}
+
 type sealCall struct {
 	req    api.SlotRequest
 	secret string
@@ -307,7 +402,9 @@ func TestWebhookRelayRules(t *testing.T) {
 	master := newFakePlugin(t, "m1", ss, g)
 	bootstrap := writeSignerSet(t, ss)
 	idFile := filepath.Join(t.TempDir(), "admin.age")
-	os.WriteFile(idFile, []byte("AGE-SECRET-KEY-TEST\n"), 0o600)
+	if ferr := os.WriteFile(idFile, []byte("AGE-SECRET-KEY-TEST\n"), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 
 	var mu sync.Mutex
 	var decrypts []string
@@ -325,7 +422,7 @@ func TestWebhookRelayRules(t *testing.T) {
 				if len(ids) != 1 || ids[0] != idFile || req.Cluster != "prod" || req.KeyID != active || !bytes.HasPrefix(wrapped, []byte(req.SlotID+":")) {
 					t.Errorf("age decrypt %v %+v %q", ids, req, wrapped)
 				}
-				if req.Params["recipient"] != "age1testrecipient" {
+				if req.Params["recipient"] != "age1pq1testrecipient" {
 					return nil, errors.New("no identity matched any of the recipients")
 				}
 				return []byte("share-" + req.SlotID), nil
@@ -350,7 +447,7 @@ func TestWebhookRelayRules(t *testing.T) {
 	}
 	approve := func(wh *relayWebhook, d Deps, extra ...string) result {
 		args := []string{"--master", master.url, "--webhook", wh.srv.URL, "--signer-ssh-key-file", alice.keyFile, "--signer-id", "alice"}
-		return runCLI(t, d, append(append(args, "webhook", "approve", "p-1"), extra...)...)
+		return runCLI(t, d, slices.Concat(args, []string{"webhook", "approve", "p-1"}, extra)...)
 	}
 	wh := newRelayWebhook(t, entry(nil))
 	r := approve(wh, deps(), "--bootstrap-signers", bootstrap, "--identity", idFile)
@@ -379,7 +476,9 @@ func TestWebhookRelayRules(t *testing.T) {
 	}
 
 	chainFile := filepath.Join(t.TempDir(), "chain.json")
-	os.WriteFile(chainFile, must(json.Marshal(api.ChainResponse{Chain: master.chain})), 0o600)
+	if ferr := os.WriteFile(chainFile, must(json.Marshal(api.ChainResponse{Chain: master.chain})), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	wh = newRelayWebhook(t, entry(nil))
 	r = runCLI(t, deps(), "--webhook", wh.srv.URL, "--signer-ssh-key-file", alice.keyFile, "--signer-id", "alice",
 		"--bootstrap-signers", bootstrap, "--identity", idFile, "webhook", "approve", "p-1", "--chain", chainFile)
@@ -449,10 +548,10 @@ func TestWebhookRelayRules(t *testing.T) {
 		{"no plain approval: no operator slots", entry(func(p *api.PendingUnlock) { p.Context.Operator = nil }), []string{"--identity", idFile}},
 		{"no plain approval: deny with --password-slot", entry(nil), []string{"--bootstrap-signers", bootstrap, "--password-slot", "password-ops", "--deny"}},
 	} {
-		wh := newRelayWebhook(t, tc.p)
+		wh = newRelayWebhook(t, tc.p)
 		d := deps()
-		r := approve(wh, d, tc.extra...)
-		posts, _ := wh.state()
+		r = approve(wh, d, tc.extra...)
+		posts, _ = wh.state()
 		if r.code != 0 || len(posts) != 1 || len(posts[0].Inputs) != 0 || len(decrypts) != 0 {
 			t.Errorf("%s: %d %s, %d decrypts, posts %+v", tc.name, r.code, r.err, len(decrypts), posts)
 		}
@@ -477,10 +576,10 @@ func TestWebhookRelayRules(t *testing.T) {
 		{"a password slot the entry does not list", "--password-slot password-ops: p-1 does not list it as an operator slot", entry(func(p *api.PendingUnlock) { p.Context.Operator = nil }), []string{"--bootstrap-signers", bootstrap, "--password-slot", "password-ops"}},
 		{"an age slot named as a password slot", "--password-slot age-0: in key " + active + " it is of type age, not password", entry(nil), []string{"--bootstrap-signers", bootstrap, "--password-slot", "age-0"}},
 	} {
-		wh := newRelayWebhook(t, tc.p)
+		wh = newRelayWebhook(t, tc.p)
 		d, prompt := withPrompt("typed passphrase")
-		r := approve(wh, d, append(tc.extra, "--identity", idFile)...)
-		posts, _ := wh.state()
+		r = approve(wh, d, append(tc.extra, "--identity", idFile)...)
+		posts, _ = wh.state()
 		if r.code == 0 || !strings.Contains(r.err, tc.want) || len(posts) != 0 || len(seals) != 0 || len(decrypts) != 0 || len(prompt.prompts) != 0 {
 			t.Errorf("%s: %d %q %s, %d posts, %d seals, %d prompts", tc.name, r.code, r.out, r.err, len(posts), len(seals), len(prompt.prompts))
 		}

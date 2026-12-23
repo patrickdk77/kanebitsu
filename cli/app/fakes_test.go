@@ -126,7 +126,7 @@ func newAdmin(t *testing.T, id string) admin {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), id)
-	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+	if err = os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s, err := sshsigner.FromKeyFile(id, path, nil)
@@ -204,7 +204,7 @@ func newTestKey(t *testing.T, cluster string, nodes []api.NodeInfo, policy strin
 }
 
 const (
-	genesisPolicy = "2 of [1 of [tpm:m1, tpm:m2, tpm:m3], 1 of [password:ops, age:age1testrecipient], tang:https://unlock.example/?thp=abc]"
+	genesisPolicy = "2 of [1 of [tpm:m1, tpm:m2, tpm:m3], 1 of [password:ops, age:age1pq1testrecipient], tang:https://unlock.example/?thp=abc]"
 	stagedPolicy  = "1 of [tpm:m1, awskms:arn:aws:kms:us-east-1:111122223333:key/abcd]"
 )
 
@@ -274,13 +274,22 @@ func newFakePlugin(t *testing.T, node string, bootstrap api.SignerSet, chain ...
 
 func (f *fakePlugin) serveUnix(t *testing.T) string {
 	path := filepath.Join(t.TempDir(), "admin.sock")
-	ln, err := net.Listen("unix", path)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: f}
-	go srv.Serve(ln)
-	t.Cleanup(func() { srv.Close() })
+	srv := &http.Server{Handler: f, ReadHeaderTimeout: 10 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		if cerr := srv.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+		if serr := <-serveErr; !errors.Is(serr, http.ErrServerClosed) {
+			t.Error(serr)
+		}
+	})
 	return path
 }
 
@@ -290,9 +299,12 @@ func (f *fakePlugin) counts() (proposals, pushes, unlocks int) {
 	return len(f.proposals), len(f.pushes), len(f.unlocks)
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+func writeJSON(t testing.TB, w http.ResponseWriter, v any) {
+	t.Helper()
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		t.Error(err)
+	}
 }
 
 func (f *fakePlugin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -300,11 +312,11 @@ func (f *fakePlugin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == api.AdminPathStatus:
-		writeJSON(w, f.status)
+		writeJSON(f.t, w, f.status)
 	case r.Method == http.MethodGet && r.URL.Path == api.AdminPathNodeInfo:
-		writeJSON(w, f.nodeInfo)
+		writeJSON(f.t, w, f.nodeInfo)
 	case r.Method == http.MethodGet && r.URL.Path == api.AdminPathChain:
-		writeJSON(w, api.ChainResponse{Chain: f.chain})
+		writeJSON(f.t, w, api.ChainResponse{Chain: f.chain})
 	case r.Method == http.MethodPost && r.URL.Path == api.AdminPathPropose:
 		var req api.ProposeRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -314,11 +326,11 @@ func (f *fakePlugin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.proposals = append(f.proposals, req)
 		rec, err := f.next(req)
 		if err != nil {
-			http.Error(w, err.Error(), 409)
+			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 		body, _ := json.Marshal(rec)
-		writeJSON(w, api.ProposeResponse{Record: *rec, Signed: api.SignedRecord{Body: body}})
+		writeJSON(f.t, w, api.ProposeResponse{Record: *rec, Signed: api.SignedRecord{Body: body}})
 	case r.Method == http.MethodPost && r.URL.Path == api.AdminPathChain:
 		var push api.ChainPush
 		if err := json.NewDecoder(r.Body).Decode(&push); err != nil {
@@ -326,7 +338,7 @@ func (f *fakePlugin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := f.accept(push.Records); err != nil {
-			http.Error(w, err.Error(), 409)
+			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 		f.pushes = append(f.pushes, push.Records)
@@ -343,7 +355,7 @@ func (f *fakePlugin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.onUnlock != nil {
 			f.onUnlock(f, req)
 		}
-		writeJSON(w, api.UnlockResponse{Status: f.status})
+		writeJSON(f.t, w, api.UnlockResponse{Status: f.status})
 	default:
 		http.Error(w, "not found", 404)
 	}
@@ -483,7 +495,9 @@ func (f *fakePlugin) accept(recs []api.SignedRecord) error {
 	trust := f.bootstrap
 	if len(f.chain) > 0 {
 		var parent api.Record
-		json.Unmarshal(f.chain[len(f.chain)-1].Body, &parent)
+		if err := json.Unmarshal(f.chain[len(f.chain)-1].Body, &parent); err != nil {
+			return err
+		}
 		trust = parent.Signers
 	}
 	if n := validSigs(trust, api.NamespaceRecord, recs[len(recs)-1]); n < trust.Threshold {

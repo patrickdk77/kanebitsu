@@ -78,9 +78,9 @@ func TestKMSStatusEncryptDecrypt(t *testing.T) {
 
 	for _, id := range []string{retiring.ID, staged.ID, archived.ID} {
 		ct := w.sealWith(id, []byte("old "+id), kmsAAD(testCluster, id))
-		dec, err := c.Decrypt(ctx, &kmsapi.DecryptRequest{KeyId: id, Ciphertext: ct, Uid: "u3"})
-		if err != nil {
-			t.Fatalf("decrypt with %s: %v", id, err)
+		dec, decErr := c.Decrypt(ctx, &kmsapi.DecryptRequest{KeyId: id, Ciphertext: ct, Uid: "u3"})
+		if decErr != nil {
+			t.Fatalf("decrypt with %s: %v", id, decErr)
 		}
 		if string(dec.Plaintext) != "old "+id {
 			t.Fatalf("decrypt with %s returned %q", id, dec.Plaintext)

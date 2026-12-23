@@ -33,17 +33,17 @@ func TestTangCAFileForUnlistedServers(t *testing.T) {
 		t.Fatal(err)
 	}
 	caFile := filepath.Join(dir, "ca.pem")
-	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+	if err = os.WriteFile(caFile, caPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	mldsaCert := func(cn string) tls.Certificate {
-		c, k, err := pqtls.Issue(caPEM, caKey, pqtls.Request{CommonName: cn, IPs: []net.IP{net.ParseIP("127.0.0.1")}, Server: true, Validity: time.Hour})
-		if err != nil {
-			t.Fatal(err)
+		c, k, issueErr := pqtls.Issue(caPEM, caKey, pqtls.Request{CommonName: cn, IPs: []net.IP{net.ParseIP("127.0.0.1")}, Server: true, Validity: time.Hour})
+		if issueErr != nil {
+			t.Fatal(issueErr)
 		}
-		kp, err := tls.X509KeyPair(c, k)
-		if err != nil {
-			t.Fatal(err)
+		kp, issueErr := tls.X509KeyPair(c, k)
+		if issueErr != nil {
+			t.Fatal(issueErr)
 		}
 		return kp
 	}
@@ -81,11 +81,15 @@ func TestTangCAFileForUnlistedServers(t *testing.T) {
 		return c
 	}
 	get := func(c *http.Client, u string) error {
-		resp, err := c.Get(u + "/adv")
-		if err == nil {
-			resp.Body.Close()
+		req, rerr := http.NewRequestWithContext(t.Context(), http.MethodGet, u+"/adv", nil)
+		if rerr != nil {
+			return rerr
 		}
-		return err
+		resp, rerr := c.Do(req)
+		if rerr != nil {
+			return rerr
+		}
+		return resp.Body.Close()
 	}
 
 	c := client(roots)

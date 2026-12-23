@@ -532,7 +532,7 @@ func TestOneKeyUnderTwoSignerTypes(t *testing.T) {
 		"rsa aws and azure":  signerSet(2, rsaAWS, rsaAzure),
 		"ssh and awskms":     {Threshold: 2, Keys: []api.SignerKey{sshEC, ec.Key()}},
 	} {
-		if err := ValidateSignerSet(ss); err == nil || !strings.Contains(err.Error(), "share one public key") {
+		if err = ValidateSignerSet(ss); err == nil || !strings.Contains(err.Error(), "share one public key") {
 			t.Errorf("%s: one key under two types accepted: %v", name, err)
 		}
 	}

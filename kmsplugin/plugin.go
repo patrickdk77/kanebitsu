@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -76,6 +77,10 @@ func New(o Options) (*Plugin, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	uids, err := adminSocketUIDs()
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Plugin{
 		cfg:         o.Config,
@@ -84,7 +89,7 @@ func New(o Options) (*Plugin, error) {
 		gens:        o.Generations,
 		log:         log,
 		relay:       o.Relay,
-		adminUIDs:   adminSocketUIDs(),
+		adminUIDs:   uids,
 		retryBase:   time.Second,
 		retryMax:    30 * time.Second,
 		retryFor:    10 * time.Minute,
@@ -160,7 +165,8 @@ func (p *Plugin) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		ln, err := net.Listen("tcp", p.cfg.PeerListen)
+		var lc net.ListenConfig
+		ln, err := lc.Listen(ctx, "tcp", p.cfg.PeerListen)
 		if err != nil {
 			return fmt.Errorf("peer listener: %w", err)
 		}
@@ -194,7 +200,9 @@ func (p *Plugin) Close() {
 		s.Stop()
 	}
 	for _, s := range https {
-		s.Close()
+		if err := s.Close(); err != nil {
+			p.log.Warn("close admin server", "error", err)
+		}
 	}
 	p.wg.Wait()
 
@@ -244,12 +252,6 @@ func (p *Plugin) goBackground(fn func()) bool {
 	return true
 }
 
-func (p *Plugin) watch() <-chan struct{} {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.changed
-}
-
 func (p *Plugin) bumpLocked() {
 	close(p.changed)
 	p.changed = make(chan struct{})
@@ -259,12 +261,16 @@ func (p *Plugin) bumpLocked() {
 // 0600 and owned by that user, so nobody else can connect anyway, and a
 // plugin running unprivileged (as in the end-to-end tests) stays reachable.
 // Under systemd the plugin runs as root and this is UID 0 alone.
-func adminSocketUIDs() []uint32 {
+func adminSocketUIDs() ([]uint32, error) {
 	uids := []uint32{0}
-	if euid := uint32(os.Geteuid()); euid != 0 {
-		uids = append(uids, euid)
+	euid := os.Geteuid()
+	if euid < 0 || euid > math.MaxUint32 {
+		return nil, fmt.Errorf("kmsplugin: effective uid %d is out of range", euid)
 	}
-	return uids
+	if euid != 0 {
+		uids = append(uids, uint32(euid))
+	}
+	return uids, nil
 }
 
 func kmsSocketMode(uids []uint32) os.FileMode {

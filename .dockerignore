@@ -9,3 +9,4 @@ test
 *.md
 **/*_test.go
 **/testdata
+.github

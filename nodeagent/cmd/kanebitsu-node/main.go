@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -119,7 +120,9 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (*o
 		}
 		if err := fs.Set(ef.flag, v); err != nil {
 			err = fmt.Errorf("bad %s=%q: %w", ef.env, v, err)
-			fmt.Fprintln(stderr, err)
+			if _, werr := fmt.Fprintln(stderr, err); werr != nil {
+				return nil, errors.Join(err, werr)
+			}
 			return nil, err
 		}
 	}
@@ -180,7 +183,7 @@ func run(args []string) int {
 	}
 
 	var level slog.Level
-	if err := level.UnmarshalText([]byte(strings.ToLower(o.logLevel))); err != nil {
+	if err = level.UnmarshalText([]byte(strings.ToLower(o.logLevel))); err != nil {
 		fmt.Fprintf(os.Stderr, "bad -log-level: %v\n", err)
 		return 2
 	}
@@ -220,7 +223,11 @@ func run(args []string) int {
 		log.Error("fanotify", "err", err)
 		return 1
 	}
-	defer notifier.Close()
+	defer func() {
+		if cerr := notifier.Close(); cerr != nil {
+			log.Error("close fanotify", "err", cerr)
+		}
+	}()
 
 	engine := reload.New(src, reload.SystemClock{}, log)
 	d := driver.New(driver.Config{NodeID: o.nodeName, StateDir: o.stateDir, Version: version},
@@ -229,12 +236,12 @@ func run(args []string) int {
 	errc := make(chan error, 2)
 	go func() { errc <- fmt.Errorf("fanotify loop: %w", notifier.Run(d.HandleEvent)) }()
 
-	if err := d.Restore(); err != nil {
+	if err = d.Restore(); err != nil {
 		log.Error("restore volume state", "err", err)
 		return 1
 	}
 
-	lis, err := driver.Listen(o.endpoint)
+	lis, err := driver.Listen(ctx, o.endpoint)
 	if err != nil {
 		log.Error("listen", "endpoint", o.endpoint, "err", err)
 		return 1

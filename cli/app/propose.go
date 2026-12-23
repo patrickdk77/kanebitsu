@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -58,7 +59,7 @@ func (a *App) startProposal(ctx context.Context, out string, own *api.SignerSet)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := a.verifiedRecord(p.chain); err != nil {
+	if _, err = a.verifiedRecord(p.chain); err != nil {
 		return nil, err
 	}
 	p.trust, err = a.trustFor(p.chain, own)
@@ -89,7 +90,7 @@ func (a *App) finishProposal(ctx context.Context, p *proposal, req api.ProposeRe
 	if err != nil {
 		return fmt.Errorf("proposal from %s: %w", p.client.Name, err)
 	}
-	if err := a.checkRecordCluster(rec); err != nil {
+	if err = a.checkRecordCluster(rec); err != nil {
 		return fmt.Errorf("proposal from %s: %w", p.client.Name, err)
 	}
 	prev, err := a.newestRecord(p.chain)
@@ -100,7 +101,9 @@ func (a *App) finishProposal(ctx context.Context, p *proposal, req api.ProposeRe
 	if err != nil {
 		return fmt.Errorf("proposal from %s refused: %w", p.client.Name, err)
 	}
-	a.printChanges(rec, changes)
+	if err = a.printChanges(rec, changes); err != nil {
+		return err
+	}
 	if err := a.addSignature(ctx, &signed); err != nil {
 		return err
 	}
@@ -109,7 +112,9 @@ func (a *App) finishProposal(ctx context.Context, p *proposal, req api.ProposeRe
 		if err := writeSigned(p.out, signed); err != nil {
 			return err
 		}
-		fmt.Fprintf(a.deps.Stdout, "wrote %s: generation %d, %d of %d signatures\n", p.out, rec.Generation, valid, p.trust.Threshold)
+		if _, werr := fmt.Fprintf(a.deps.Stdout, "wrote %s: generation %d, %d of %d signatures\n", p.out, rec.Generation, valid, p.trust.Threshold); werr != nil {
+			return werr
+		}
 		return nil
 	}
 	if valid < p.trust.Threshold {
@@ -118,7 +123,9 @@ func (a *App) finishProposal(ctx context.Context, p *proposal, req api.ProposeRe
 	if err := p.client.Push(ctx, append(append([]api.SignedRecord{}, p.chain...), signed)); err != nil {
 		return err
 	}
-	fmt.Fprintf(a.deps.Stdout, "pushed generation %d to %s\n", rec.Generation, p.client.Name)
+	if _, werr := fmt.Fprintf(a.deps.Stdout, "pushed generation %d to %s\n", rec.Generation, p.client.Name); werr != nil {
+		return werr
+	}
 	return nil
 }
 
@@ -154,11 +161,16 @@ func (a *App) newestRecord(chain []api.SignedRecord) (*api.Record, error) {
 	return r, nil
 }
 
-func (a *App) printChanges(rec *api.Record, changes []string) {
-	fmt.Fprintf(a.deps.Stdout, "generation %d of cluster %s:\n", rec.Generation, rec.Cluster)
-	for _, c := range changes {
-		fmt.Fprintf(a.deps.Stdout, "  %s\n", c)
+func (a *App) printChanges(rec *api.Record, changes []string) error {
+	if _, err := fmt.Fprintf(a.deps.Stdout, "generation %d of cluster %s:\n", rec.Generation, rec.Cluster); err != nil {
+		return err
 	}
+	for _, c := range changes {
+		if _, err := fmt.Fprintf(a.deps.Stdout, "  %s\n", c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *App) addSignature(ctx context.Context, sr *api.SignedRecord) error {
@@ -176,7 +188,8 @@ func (a *App) addSignature(ctx context.Context, sr *api.SignedRecord) error {
 			kept = append(kept, old)
 		}
 	}
-	sr.Signatures = append(kept, sig)
+	kept = append(kept, sig)
+	sr.Signatures = kept
 	return nil
 }
 
@@ -203,7 +216,7 @@ func (a *App) countValid(trust api.SignerSet, sr api.SignedRecord) (int, []strin
 
 func readSigned(path string) (api.SignedRecord, error) {
 	var sr api.SignedRecord
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return sr, err
 	}
@@ -216,7 +229,7 @@ func readSigned(path string) (api.SignedRecord, error) {
 	return sr, nil
 }
 
-func writeSigned(path string, sr api.SignedRecord) error {
+func writeSigned(path string, sr api.SignedRecord) (err error) {
 	data, err := json.MarshalIndent(sr, "", "  ")
 	if err != nil {
 		return err
@@ -226,16 +239,18 @@ func writeSigned(path string, sr api.SignedRecord) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
+	defer func() {
+		if rerr := os.Remove(tmp.Name()); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			err = errors.Join(err, rerr)
+		}
+	}()
+	if _, err = tmp.Write(data); err != nil {
+		return errors.Join(err, tmp.Close())
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
+	if err = tmp.Sync(); err != nil {
+		return errors.Join(err, tmp.Close())
 	}
-	if err := tmp.Close(); err != nil {
+	if err = tmp.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
@@ -368,8 +383,11 @@ func (a *App) initCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&policy, "policy", "", "policy expression for the first key")
 	cmd.Flags().StringVar(&signersFile, "signers", "", "signer set file (JSON or YAML)")
-	cmd.MarkFlagRequired("policy")
-	cmd.MarkFlagRequired("signers")
+	for _, name := range []string{"policy", "signers"} {
+		if err := cmd.MarkFlagRequired(name); err != nil {
+			panic(err)
+		}
+	}
 	addOut(cmd, &out)
 	return cmd
 }
@@ -404,7 +422,9 @@ func (a *App) keyCmd() *cobra.Command {
 		},
 	}
 	stage.Flags().StringVar(&policy, "policy", "", "policy expression")
-	stage.MarkFlagRequired("policy")
+	if err := stage.MarkFlagRequired("policy"); err != nil {
+		panic(err)
+	}
 	addOut(stage, &out)
 
 	var actOut string
@@ -459,7 +479,9 @@ func (a *App) checkLoadedEverywhere(ctx context.Context, id string) error {
 		return nil
 	}
 	for _, m := range missing {
-		fmt.Fprintln(a.deps.Stdout, m)
+		if _, werr := fmt.Fprintln(a.deps.Stdout, m); werr != nil {
+			return werr
+		}
 	}
 	return fmt.Errorf("key %s is not loaded on %d of %d masters", id, len(missing), len(cs))
 }
@@ -497,7 +519,9 @@ func (a *App) slotCmd() *cobra.Command {
 		},
 	}
 	add.Flags().StringVar(&parent, "parent", "", "policy node ID of the group, for example r.1")
-	add.MarkFlagRequired("parent")
+	if err := add.MarkFlagRequired("parent"); err != nil {
+		panic(err)
+	}
 	addOut(add, &out)
 
 	var rmOut string
@@ -548,7 +572,9 @@ func (a *App) nodeCmd() *cobra.Command {
 		},
 	}
 	add.Flags().StringVar(&from, "from", "", "admin URL of the new node's plugin")
-	add.MarkFlagRequired("from")
+	if err := add.MarkFlagRequired("from"); err != nil {
+		panic(err)
+	}
 	addOut(add, &out)
 
 	var rmOut string

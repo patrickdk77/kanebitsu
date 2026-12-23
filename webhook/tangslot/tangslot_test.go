@@ -118,7 +118,9 @@ func TestUnwrapErrorMapping(t *testing.T) {
 		{"503", status(http.StatusServiceUnavailable), api.ErrUnavailable},
 		{"500", status(http.StatusInternalServerError), api.ErrUnavailable},
 		{"timeout", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.Copy(io.Discard, r.Body)
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Error(err)
+			}
 			<-r.Context().Done()
 		}), api.ErrUnavailable},
 	}
@@ -171,7 +173,9 @@ func TestUnwrapAttestationHeaders(t *testing.T) {
 	var seen api.UnlockContext
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+api.WebhookPathChallenge, func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(api.ChallengeResponse{Nonce: nonce, Expires: time.Now().Add(time.Minute)})
+		if encErr := json.NewEncoder(w).Encode(api.ChallengeResponse{Nonce: nonce, Expires: time.Now().Add(time.Minute)}); encErr != nil {
+			t.Error(encErr)
+		}
 	})
 	mux.HandleFunc("POST /rec/{kid}", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -185,18 +189,20 @@ func TestUnwrapAttestationHeaders(t *testing.T) {
 			http.Error(w, "bad attestation", http.StatusForbidden)
 			return
 		}
-		out, err := ks.Recover(r.PathValue("kid"), body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		out, recErr := ks.Recover(r.PathValue("kid"), body)
+		if recErr != nil {
+			http.Error(w, recErr.Error(), http.StatusBadRequest)
 			return
 		}
-		_, _ = w.Write(out)
+		if _, werr := w.Write(out); werr != nil { //nolint:gosec // the fake Tang writes a JWK as application/jose+json, not HTML
+			t.Error(werr)
+		}
 	})
 	es := httptest.NewServer(mux)
 	defer es.Close()
 
 	req := request(es.URL, stockSignThp, AttestTPM)
-	if _, err := New(Config{HTTPClient: es.Client()}).Unwrap(context.Background(), req, wrapped, nil); err == nil {
+	if _, err = New(Config{HTTPClient: es.Client()}).Unwrap(context.Background(), req, wrapped, nil); err == nil {
 		t.Fatal("attest=tpm without an attester succeeded")
 	}
 	got, err := New(Config{HTTPClient: es.Client(), Attester: echoAttester{"m1"}}).Unwrap(context.Background(), req, wrapped, nil)

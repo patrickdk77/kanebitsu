@@ -245,6 +245,7 @@ Notes per command:
 
 - `init` takes the signer set from `--signers` (JSON or YAML). The CLI counts the signatures on record 1 against `bootstrapSigners`, and the plugins check it against their own `bootstrapSigners`, so the three sets should match.
 - `init`, `key stage` and `slot add` with a `password:NAME` leaf prompt twice, without echo, for each new passphrase.
+- `init`, `key stage` and `slot add` refuse an `age:` leaf with an X25519 recipient, `age1...` without a plugin name, before they send the proposal. Use an `age1pq1` recipient or a plugin recipient. `record sign` refuses a record that adds such a slot.
 - `key activate` first asks every master for status. If any master does not have the key loaded or does not answer, it prints those masters with the reason and exits 1 without proposing.
 - `slot add` passes SPEC through as written, for example `tpm:m4`, `tang:https://unlock.example/?thp=AbC`, `gcpkms:projects/p/locations/l/keyRings/r/cryptoKeys/k`. `--parent` is the policy node ID of the group, such as `r` or `r.1`.
 - `signers set` prints each signer with the first 16 hex characters of the SHA-256 of its public key, and its key ARN or key name. A signer that keeps its ID but gets another key gets its own line, such as `signer bob changes key: ...`. `record sign` prints the same lines for a signer change, so compare the fingerprints with the keys you collected before you sign.

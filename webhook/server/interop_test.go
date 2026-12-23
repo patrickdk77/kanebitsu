@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -39,9 +40,8 @@ func TestClevisClientAgainstServer(t *testing.T) {
 		t.Fatalf("clevis cannot decrypt a tangslot JWE: %v", err)
 	}
 	aad := e.req(tangslot.AttestNone).AAD()
-	want := append(binary.BigEndian.AppendUint16(nil, uint16(len(aad))), aad...)
-	want = append(want, secret...)
-	if !bytes.Equal(pt, want) {
+	want := append(bytes.Clone(aad), secret...)
+	if len(pt) < 2 || int(binary.BigEndian.Uint16(pt)) != len(aad) || !bytes.Equal(pt[2:], want) {
 		t.Fatal("clevis plaintext is not the framed secret")
 	}
 }
@@ -49,14 +49,19 @@ func TestClevisClientAgainstServer(t *testing.T) {
 func copyStockKeys(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+	src := openTestRoot(t, filepath.Join("..", "testdata", "tangkeys"))
+	dst := openTestRoot(t, dir)
 	for _, pat := range []string{"*.jwk", ".*.jwk"} {
-		files, _ := filepath.Glob(filepath.Join("..", "testdata", "tangkeys", pat))
+		files, err := fs.Glob(src.FS(), pat)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, f := range files {
-			b, err := os.ReadFile(f)
+			b, err := src.ReadFile(f)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, filepath.Base(f)), b, 0o600); err != nil {
+			if err := dst.WriteFile(f, b, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -86,22 +91,25 @@ func TestStockTangKeyDirAndRotation(t *testing.T) {
 	e.thp = stockSign
 
 	get := func(path string) (int, []byte) {
-		resp, err := e.client.Get(e.ts.URL + path)
-		if err != nil {
-			t.Fatal(err)
+		resp, getErr := doRequest(t, e.client, http.MethodGet, e.ts.URL+path, "", nil)
+		if getErr != nil {
+			t.Fatal(getErr)
 		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
+		defer closeBody(t, resp)
+		b, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
 		return resp.StatusCode, b
 	}
 	code, b := get("/adv/" + stockHiddenSign)
 	if code != http.StatusOK {
 		t.Fatalf("adv for rotated key: %d", code)
 	}
-	if _, err := tang.ParseAdvertisement(b); err != nil {
+	if _, err = tang.ParseAdvertisement(b); err != nil {
 		t.Fatal(err)
 	}
-	if code, _ := get("/adv/" + stockExch); code != http.StatusNotFound {
+	if code, _ = get("/adv/" + stockExch); code != http.StatusNotFound {
 		t.Fatalf("adv for an exchange key: %d", code)
 	}
 	code, b = get("/adv")
@@ -112,13 +120,13 @@ func TestStockTangKeyDirAndRotation(t *testing.T) {
 
 	wrapped := e.wrap(tangslot.AttestNone, secret)
 
-	if err := os.Rename(filepath.Join(dir, stockExch+".jwk"), filepath.Join(dir, "."+stockExch+".jwk")); err != nil {
+	if err = os.Rename(filepath.Join(dir, stockExch+".jwk"), filepath.Join(dir, "."+stockExch+".jwk")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := LoadKeyDir(dir); err == nil {
+	if _, _, err = LoadKeyDir(dir); err == nil {
 		t.Fatal("loaded a dir without an advertised exchange key")
 	}
-	if _, err := writeNewKey(dir, tang.AlgExchange); err != nil {
+	if _, err = writeNewKey(dir, tang.AlgExchange); err != nil {
 		t.Fatal(err)
 	}
 	rotated, _, err := LoadKeyDir(dir)

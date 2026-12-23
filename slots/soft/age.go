@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -47,7 +48,7 @@ func parseAgeRecipient(s string, ui *plugin.ClientUI) (age.Recipient, error) {
 	case strings.HasPrefix(s, "age1") && strings.Count(s, "1") > 1:
 		return plugin.NewRecipient(s, ui)
 	case strings.HasPrefix(s, "age1"):
-		return age.ParseX25519Recipient(s)
+		return nil, errors.New("X25519 age recipients (age1...) are not post-quantum: use an age1pq1 recipient")
 	}
 	return nil, errors.New("unknown age recipient type")
 }
@@ -127,13 +128,15 @@ func ageDecrypt(identityFiles []string, ui *plugin.ClientUI, req api.SlotRequest
 	return secret, nil
 }
 
-func readAgeIdentityFile(name string, ui *plugin.ClientUI) ([]age.Identity, error) {
-	f, err := os.Open(name)
+func readAgeIdentityFile(name string, ui *plugin.ClientUI) (ids []age.Identity, err error) {
+	f, err := os.Open(filepath.Clean(name)) //nolint:gosec // the operator names the identity file, which may be a symlink anywhere
 	if err != nil {
 		return nil, fmt.Errorf("age: open identity file: %w", err)
 	}
-	defer f.Close()
-	ids, err := parseAgeIdentities(f, ui)
+	defer func() {
+		err = errors.Join(err, f.Close())
+	}()
+	ids, err = parseAgeIdentities(f, ui)
 	if err != nil {
 		return nil, fmt.Errorf("age: identity file %s: %w", name, err)
 	}

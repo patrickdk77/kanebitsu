@@ -91,7 +91,7 @@ The active key changes only when a record says so. If the new active key is not 
 | remove-node | Removes the node named in `node.name`. |
 | set-signers | Replaces the signer set. |
 
-A proposal checks its policy or slot expression before it wraps anything. A leaf the keyring refuses, for example an azurekv key ID without the version, `https://VAULT.vault.azure.net/keys/NAME`, fails the proposal with 400 and names the expected form. An azurekv slot has to name a version because unwrap must reach the key version that wrapped.
+A proposal checks its policy or slot expression before it wraps anything. A leaf the keyring refuses, for example an azurekv key ID without the version, `https://VAULT.vault.azure.net/keys/NAME`, fails the proposal with 400 and names the expected form. An azurekv slot has to name a version because unwrap must reach the key version that wrapped. An `age:` leaf with an X25519 recipient, `age1...` without a plugin name, fails the same way, because new age slots take only `age1pq1` and plugin recipients. Age slots already in the record still open.
 
 ## Config
 
@@ -125,7 +125,7 @@ The plugin reads `/etc/kanebitsu/kms.yaml`. `deploy/kms/kms.yaml` is a sample. U
 
 Write `gcpkms: {}` to turn gcpkms on with Application Default Credentials as they already are. Leave a cloud section out on nodes without credentials for that cloud, because its client fails to start without them.
 
-Flags are `--config`, default `/etc/kanebitsu/kms.yaml`, and `--log-level`, one of debug, info, warn or error.
+Flags are `--config`, default `/etc/kanebitsu/kms.yaml`, and `--log-level`, one of debug, info, warn or error. `--version` prints the version and exits.
 
 ### TLS
 

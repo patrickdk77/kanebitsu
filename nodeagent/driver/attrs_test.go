@@ -13,7 +13,7 @@ import (
 const gcpAudience = "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/pool/providers/prov"
 
 func podAttrs() map[string]string {
-	return map[string]string{
+	return map[string]string{ //nolint:gosec // test pod attributes, not a credential
 		AttrPodNamespace:               "shop",
 		AttrPodName:                    "web-7d9f",
 		AttrPodUID:                     "0b6c1f2e-uid",
@@ -103,7 +103,11 @@ func TestParseProviders(t *testing.T) {
 }
 
 func TestParseFileMode(t *testing.T) {
-	for in, want := range map[string]os.FileMode{"": 0o440, "0400": 0o400, "640": 0o640, " 0444 ": 0o444, "0": 0} {
+	for _, c := range []struct {
+		in   string
+		want os.FileMode
+	}{{"", 0o440}, {"0400", 0o400}, {"640", 0o640}, {" 0444 ", 0o444}, {"0", 0}} {
+		in, want := c.in, c.want
 		a := podAttrs()
 		a[AttrFileMode] = in
 		va, err := ParseAttributes(a)
@@ -179,31 +183,31 @@ func TestParseTokens(t *testing.T) {
 		t.Errorf("tokens = %+v", tok)
 	}
 
-	tok, ok, err = ParseTokens(map[string]string{AttrTokens: `{"api://AzureADTokenExchange":{"token":"az","expirationTimestamp":"2026-12-21T13:00:00Z"}}`})
+	tok, ok, err = ParseTokens(map[string]string{AttrTokens: `{"api://AzureADTokenExchange":{"token":"az","expirationTimestamp":"2026-12-21T13:00:00Z"}}`}) //nolint:gosec // test token attribute JSON, not a credential
 	if err != nil || !ok || tok.AWS != "" || !tok.AWSExpiry.IsZero() || tok.All["api://AzureADTokenExchange"] != "az" {
 		t.Errorf("azure only: %+v ok %v err %v", tok, ok, err)
 	}
 
-	if _, ok, err := ParseTokens(map[string]string{}); ok || err != nil {
+	if _, ok, err = ParseTokens(map[string]string{}); ok || err != nil {
 		t.Errorf("no attribute: ok %v err %v", ok, err)
 	}
-	if _, ok, err := ParseTokens(map[string]string{AttrTokens: `{}`}); ok || err != nil {
+	if _, ok, err = ParseTokens(map[string]string{AttrTokens: `{}`}); ok || err != nil {
 		t.Errorf("empty map: ok %v err %v", ok, err)
 	}
-	if _, _, err := ParseTokens(map[string]string{AttrTokens: `not json`}); err == nil {
+	if _, _, err = ParseTokens(map[string]string{AttrTokens: `not json`}); err == nil {
 		t.Errorf("bad JSON accepted")
 	}
-	tok, ok, err = ParseTokens(map[string]string{AttrTokens: `{"":{"token":"kube","expirationTimestamp":"2026-12-21T13:00:00Z"},"api://AzureADTokenExchange":{"token":"az","expirationTimestamp":"2026-12-21T13:00:00Z"}}`})
+	tok, ok, err = ParseTokens(map[string]string{AttrTokens: `{"":{"token":"kube","expirationTimestamp":"2026-12-21T13:00:00Z"},"api://AzureADTokenExchange":{"token":"az","expirationTimestamp":"2026-12-21T13:00:00Z"}}`}) //nolint:gosec // test token attribute JSON, not a credential
 	if _, kept := tok.All[""]; err != nil || !ok || kept || len(tok.All) != 1 || !tok.EmptyAudience {
 		t.Errorf("empty audience: %+v ok %v err %v", tok, ok, err)
 	}
-	tok, ok, err = ParseTokens(map[string]string{AttrTokens: `{"":{"token":"kube","expirationTimestamp":"2026-12-21T13:00:00Z"}}`})
+	tok, ok, err = ParseTokens(map[string]string{AttrTokens: `{"":{"token":"kube","expirationTimestamp":"2026-12-21T13:00:00Z"}}`}) //nolint:gosec // test token attribute JSON, not a credential
 	if err != nil || ok || tok.All != nil || !tok.EmptyAudience {
 		t.Errorf("only an empty audience: %+v ok %v err %v", tok, ok, err)
 	}
 	a := podAttrs()
 	a[AttrTokens] = "not json"
-	if _, err := ParseAttributes(a); err == nil {
+	if _, err = ParseAttributes(a); err == nil {
 		t.Errorf("ParseAttributes accepted a bad tokens attribute")
 	}
 	delete(a, AttrTokens)

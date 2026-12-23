@@ -12,6 +12,8 @@ import (
 
 const maxPolicyDepth = 32
 
+const paramAttest = "attest"
+
 type policyParser struct {
 	s   string
 	pos int
@@ -211,6 +213,9 @@ func newSlotSpec(typ, value string) (*SlotSpec, error) {
 		if !strings.HasPrefix(value, "age1") {
 			return nil, fmt.Errorf("age recipient %q does not start with age1", value)
 		}
+		if !strings.HasPrefix(value, "age1pq1") && strings.Count(value, "1") == 1 {
+			return nil, fmt.Errorf("age recipient %q: X25519 age recipients (age1...) are not post-quantum: use an age1pq1 recipient", value)
+		}
 		return &SlotSpec{Type: typ, Params: map[string]string{"recipient": value}}, nil
 	case api.SlotTypePassword:
 		if err := checkName(value); err != nil {
@@ -226,7 +231,7 @@ func checkName(s string) error {
 		return fmt.Errorf("%q must be 1 to 253 characters", s)
 	}
 	for _, r := range s {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '.' || r == '_') {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '.' && r != '_' {
 			return fmt.Errorf("%q may only hold letters, digits, '-', '.' and '_'", s)
 		}
 	}
@@ -271,8 +276,8 @@ func tangParams(value string) (map[string]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tang url query: %w", err)
 	}
-	params := map[string]string{"attest": "tpm"}
-	for _, k := range []string{"thp", "kem", "attest"} {
+	params := map[string]string{paramAttest: "tpm"}
+	for _, k := range []string{"thp", "kem", paramAttest} {
 		v, ok := q[k]
 		if !ok {
 			continue
@@ -283,7 +288,7 @@ func tangParams(value string) (map[string]string, error) {
 		params[k] = v[0]
 		q.Del(k)
 	}
-	if a := params["attest"]; a != "tpm" && a != "none" {
+	if a := params[paramAttest]; a != "tpm" && a != "none" {
 		return nil, fmt.Errorf("tang url: attest must be tpm or none, not %q", a)
 	}
 	u.RawQuery = q.Encode()
@@ -336,7 +341,7 @@ func formatSlot(typ string, params map[string]string) string {
 			return typ + ":" + raw
 		}
 		q := u.Query()
-		for _, k := range []string{"thp", "kem", "attest"} {
+		for _, k := range []string{"thp", "kem", paramAttest} {
 			if v := params[k]; v != "" {
 				q.Set(k, v)
 			}

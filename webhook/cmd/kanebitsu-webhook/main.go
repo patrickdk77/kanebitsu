@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -26,9 +27,16 @@ func (keyringVerifier) VerifySignature(key api.SignerKey, namespace string, msg,
 	return keyring.VerifySignature(key, namespace, msg, sig)
 }
 
+var version = "dev"
+
 func main() {
 	configPath := flag.String("config", "/etc/kanebitsu/webhook.yaml", "config file")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if err := run(*configPath, log); err != nil {
 		log.Error("kanebitsu-webhook", "err", err)
@@ -76,7 +84,7 @@ func run(configPath string, log *slog.Logger) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if _, err := srv.Refresh(ctx); err != nil {
+	if _, err = srv.Refresh(ctx); err != nil {
 		log.Warn("no verified record yet; attested requests and approvals get 503 until one verifies", "err", err)
 	}
 
@@ -85,7 +93,9 @@ func run(configPath string, log *slog.Logger) error {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = hs.Shutdown(sctx)
+		if serr := hs.Shutdown(sctx); serr != nil {
+			log.Warn("shutdown", "err", serr)
+		}
 	}()
 	log.Info("listening", "addr", cfg.Listen, "tls", tlsCfg != nil, "clientAuth", cfg.TLS.ClientAuth, "approval", cfg.Approval, "attest", cfg.Attest, "hold", cfg.Hold.Duration, "signingKeys", keys.SigningThumbprints())
 	if tlsCfg != nil {

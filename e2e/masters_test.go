@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -121,11 +122,11 @@ func requireWebhookBinary(t *testing.T) string {
 			builtWebhook.err = err
 			return
 		}
-		cmd := exec.Command("go", "build", "-trimpath", "-buildmode=pie", "-ldflags", "-s -w",
+		cmd := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-buildmode=pie", "-ldflags", "-s -w", //nolint:gosec // the e2e harness builds the binaries under test
 			"-o", built.dir+string(filepath.Separator), "./webhook/cmd/kanebitsu-webhook")
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
-			builtWebhook.err = fmt.Errorf("go build: %v\n%s", err, out)
+			builtWebhook.err = fmt.Errorf("go build: %w\n%s", err, out)
 			return
 		}
 		builtWebhook.path = filepath.Join(built.dir, "kanebitsu-webhook")
@@ -148,7 +149,7 @@ func (e *mastersEnv) master(name string) *master {
 
 func (e *mastersEnv) addAdmins(ids ...string) []api.SignerKey {
 	e.t.Helper()
-	var keys []api.SignerKey
+	keys := make([]api.SignerKey, 0, len(ids))
 	for _, id := range ids {
 		a := &admin{id: id, key: e.path("admins/" + id + ".mldsa"), config: e.path("admins/" + id + ".yaml")}
 		e.admins[id] = a
@@ -171,7 +172,7 @@ func (e *mastersEnv) addAdmins(ids ...string) []api.SignerKey {
 
 func (e *mastersEnv) writeAdminConfig(a *admin) {
 	e.t.Helper()
-	var masters []string
+	masters := make([]string, 0, len(e.masters))
 	for _, m := range e.masters {
 		masters = append(masters, m.peerURL)
 	}
@@ -202,7 +203,7 @@ func (e *mastersEnv) cliAs(a *admin, stdin string, args ...string) (string, erro
 	e.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, e.b.cli, append([]string{"--config", a.config}, args...)...)
+	cmd := exec.CommandContext(ctx, e.b.cli, append([]string{"--config", a.config}, args...)...) //nolint:gosec // the e2e harness runs the CLI under test
 	cmd.Env = e.env
 	cmd.Dir = e.dir
 	cmd.Stdin = strings.NewReader(stdin)
@@ -298,12 +299,18 @@ func (e *mastersEnv) adminGet(m *master, path string, v any) error {
 			return d.DialContext(ctx, "unix", m.adminSock)
 		},
 	}}
-	resp, err := hc.Get("http://localhost" + path)
+	req, err := http.NewRequestWithContext(e.t.Context(), http.MethodGet, "http://localhost"+path, nil)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err = errors.Join(err, resp.Body.Close()); err != nil {
+		return err
+	}
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("%s %s: %s %s", m.name, path, resp.Status, b)
 	}
@@ -342,7 +349,7 @@ func (e *mastersEnv) chainOf(m *master) []api.SignedRecord {
 // waitGeneration also checks that every master holds the same chain.
 func (e *mastersEnv) waitGeneration(gen uint64) {
 	e.t.Helper()
-	var procs []*proc
+	procs := make([]*proc, 0, len(e.masters))
 	for _, m := range e.masters {
 		procs = append(procs, m.kms)
 	}
@@ -440,7 +447,8 @@ func (e *mastersEnv) writeWebhookConfig() {
 		CommonName: webhookCN, Server: true, Client: true,
 		IPs: []net.IP{net.ParseIP("127.0.0.1")}, DNSNames: []string{"localhost"},
 	})
-	var masters, nodes []string
+	masters := make([]string, 0, len(e.masters))
+	nodes := make([]string, 0, len(e.masters))
 	for _, m := range e.masters {
 		masters = append(masters, m.peerURL)
 		nodes = append(nodes, m.name)
@@ -473,12 +481,18 @@ func (e *mastersEnv) startWebhook() {
 }
 
 func (e *mastersEnv) pending() ([]api.PendingUnlock, error) {
-	resp, err := e.whClient.Get(e.webhookURL + api.WebhookPathPending)
+	req, err := http.NewRequestWithContext(e.t.Context(), http.MethodGet, e.webhookURL+api.WebhookPathPending, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	resp, err := e.whClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err = errors.Join(err, resp.Body.Close()); err != nil {
+		return nil, err
+	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("pending: %s %s", resp.Status, b)
 	}
@@ -662,7 +676,7 @@ func (e *mastersEnv) apiDoOn(m *master, method, path string, body any) (int, []b
 		}
 		r = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, m.apiURL+path, r)
+	req, err := http.NewRequestWithContext(e.t.Context(), method, m.apiURL+path, r)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -674,9 +688,8 @@ func (e *mastersEnv) apiDoOn(m *master, method, path string, body any) (int, []b
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, b, err
+	return resp.StatusCode, b, errors.Join(err, resp.Body.Close())
 }
 
 func (e *mastersEnv) putSecretOn(m *master, ns, name, value string) error {
@@ -803,13 +816,22 @@ func (e *mastersEnv) startTamperProxy(upstreamCert, upstreamKey string) {
 		Transport:     &http.Transport{TLSClientConfig: upstream},
 		FlushInterval: -1,
 	}
-	ln, err := net.Listen("tcp", strings.TrimPrefix(e.proxyURL, "https://"))
+	var lc net.ListenConfig
+	ln, err := lc.Listen(e.t.Context(), "tcp", strings.TrimPrefix(e.proxyURL, "https://"))
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	p.srv = &http.Server{Handler: rp, TLSConfig: srvTLS, ReadHeaderTimeout: 10 * time.Second}
-	go p.srv.ServeTLS(ln, "", "")
-	e.t.Cleanup(func() { p.srv.Close() })
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- p.srv.ServeTLS(ln, "", "") }()
+	e.t.Cleanup(func() {
+		if cerr := p.srv.Close(); cerr != nil {
+			e.t.Error(cerr)
+		}
+		if serr := <-serveErr; !errors.Is(serr, http.ErrServerClosed) {
+			e.t.Error(serr)
+		}
+	})
 	e.proxy = p
 }
 
@@ -845,7 +867,7 @@ func (e *mastersEnv) checkLogs(names ...string) {
 	for _, name := range names {
 		for i := 1; i <= e.runs[name]; i++ {
 			p := e.path(fmt.Sprintf("logs/%s-%d.log", name, i))
-			b, err := os.ReadFile(p)
+			b, err := readIn(filepath.Dir(p), filepath.Base(p))
 			if err != nil {
 				e.t.Fatal(err)
 			}

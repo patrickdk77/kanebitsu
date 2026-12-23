@@ -438,14 +438,21 @@ func TestGCPKMSSDKRequests(t *testing.T) {
 		pqName: pqVersion,
 		pqKey:  pqKey,
 	}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skipf("cannot listen on loopback: %v", err)
 	}
 	srv := grpc.NewServer()
 	kmspb.RegisterKeyManagementServiceServer(srv, fake)
-	go srv.Serve(lis)
-	defer srv.Stop()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(lis) }()
+	defer func() {
+		srv.Stop()
+		if serr := <-serveErr; serr != nil {
+			t.Error(serr)
+		}
+	}()
 
 	ctx := context.Background()
 	c, err := newGCPKMS(ctx,
@@ -465,17 +472,17 @@ func TestGCPKMSSDKRequests(t *testing.T) {
 	if err != nil || string(pt) != "plain" {
 		t.Fatalf("decrypt: %q %v", pt, err)
 	}
-	if _, err := c.Decrypt(ctx, testGCPKey, ct, []byte("other")); err == nil {
+	if _, err = c.Decrypt(ctx, testGCPKey, ct, []byte("other")); err == nil {
 		t.Fatal("decrypt with other AAD succeeded")
 	}
 	version := testGCPKey + "/cryptoKeyVersions/1"
 	d256 := testDigest(crypto.SHA256, "ns", []byte("m"))
 	d384 := testDigest(crypto.SHA384, "ns", []byte("m"))
-	if sig, err := c.Sign(ctx, version, "EC_SIGN_P256_SHA256", d256); err != nil || !bytes.Equal(sig, append([]byte("sig|"), d256...)) {
-		t.Fatalf("sign p256: %q %v", sig, err)
+	if sig, signErr := c.Sign(ctx, version, "EC_SIGN_P256_SHA256", d256); signErr != nil || !bytes.Equal(sig, append([]byte("sig|"), d256...)) {
+		t.Fatalf("sign p256: %q %v", sig, signErr)
 	}
-	if sig, err := c.Sign(ctx, version, "EC_SIGN_P384_SHA384", d384); err != nil || !bytes.Equal(sig, append([]byte("sig|"), d384...)) {
-		t.Fatalf("sign p384: %q %v", sig, err)
+	if sig, signErr := c.Sign(ctx, version, "EC_SIGN_P384_SHA384", d384); signErr != nil || !bytes.Equal(sig, append([]byte("sig|"), d384...)) {
+		t.Fatalf("sign p384: %q %v", sig, signErr)
 	}
 	fake.mu.Lock()
 	got := append([]string(nil), fake.digests...)
@@ -483,8 +490,8 @@ func TestGCPKMSSDKRequests(t *testing.T) {
 	if len(got) != 2 || got[0] != "sha256" || got[1] != "sha384" {
 		t.Fatalf("digest fields %v", got)
 	}
-	if got, err := c.PublicKey(ctx, version); err != nil || !bytes.Equal(got, der) {
-		t.Fatalf("public key: %v", err)
+	if got, pubErr := c.PublicKey(ctx, version); pubErr != nil || !bytes.Equal(got, der) {
+		t.Fatalf("public key: %v", pubErr)
 	}
 	pqPub, err := c.PublicKey(ctx, pqVersion)
 	if err != nil || !bytes.Equal(pqPub, pqSPKI) {

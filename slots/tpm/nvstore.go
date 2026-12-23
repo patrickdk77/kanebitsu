@@ -65,7 +65,7 @@ func (s *nvStore) Store(gen uint64) error {
 		return nil
 	}
 	if !st.defined {
-		if err := s.define(); err != nil {
+		if err = s.define(); err != nil {
 			return err
 		}
 		if st, err = s.read(); err != nil {
@@ -73,12 +73,12 @@ func (s *nvStore) Store(gen uint64) error {
 		}
 	}
 	if st.written {
-		if err := s.writeFile(genFile{Generation: gen, Counter: st.value + 1}); err != nil {
+		if err = s.writeFile(genFile{Generation: gen, Counter: st.value + 1}); err != nil {
 			return err
 		}
 		return s.increment(st.name)
 	}
-	if err := s.increment(st.name); err != nil {
+	if err = s.increment(st.name); err != nil {
 		return err
 	}
 	if st, err = s.read(); err != nil {
@@ -105,14 +105,14 @@ func (s *nvStore) current() (nvState, genFile, error) {
 	exists := err == nil
 	switch {
 	case exists:
-		if err := json.Unmarshal(b, &f); err != nil {
+		if err = json.Unmarshal(b, &f); err != nil {
 			return nvState{}, genFile{}, fmt.Errorf("tpm: parse %s: %w", s.path(), err)
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return nvState{}, genFile{}, fmt.Errorf("tpm: read generation file: %w", err)
 	}
 	if exists && st.written && f.Counter == st.value+1 {
-		if err := s.increment(st.name); err != nil {
+		if err = s.increment(st.name); err != nil {
 			return nvState{}, genFile{}, err
 		}
 		if st, err = s.read(); err != nil {

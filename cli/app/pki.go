@@ -60,8 +60,11 @@ func (a *App) pkiCmd() *cobra.Command {
 	ca.Flags().StringVar(&caCN, "cn", "", "CA common name")
 	ca.Flags().StringVar(&caOut, "out", "", "directory for ca.crt and ca.key")
 	ca.Flags().IntVar(&caDays, "days", 3650, "days the CA certificate stays valid")
-	ca.MarkFlagRequired("cn")
-	ca.MarkFlagRequired("out")
+	for _, name := range []string{"cn", "out"} {
+		if err := ca.MarkFlagRequired(name); err != nil {
+			panic(err)
+		}
+	}
 
 	var caDir, cn, out string
 	var dns, ips []string
@@ -85,11 +88,11 @@ func (a *App) pkiCmd() *cobra.Command {
 				req.IPs = append(req.IPs, ip)
 			}
 			dir := expandHome(caDir)
-			caCert, err := os.ReadFile(filepath.Join(dir, pkiCACert))
+			caCert, err := os.ReadFile(filepath.Clean(filepath.Join(dir, pkiCACert)))
 			if err != nil {
 				return err
 			}
-			caKey, err := os.ReadFile(filepath.Join(dir, pkiCAKey))
+			caKey, err := os.ReadFile(filepath.Clean(filepath.Join(dir, pkiCAKey)))
 			if err != nil {
 				return err
 			}
@@ -111,18 +114,20 @@ func (a *App) pkiCmd() *cobra.Command {
 	f.BoolVar(&client, "client", false, "allow TLS client use")
 	f.StringVar(&out, "out", "", "directory for tls.crt, tls.key and a copy of ca.crt")
 	f.IntVar(&days, "days", 365, "days the certificate stays valid")
-	issue.MarkFlagRequired("ca")
-	issue.MarkFlagRequired("cn")
-	issue.MarkFlagRequired("out")
+	for _, name := range []string{"ca", "cn", "out"} {
+		if err := issue.MarkFlagRequired(name); err != nil {
+			panic(err)
+		}
+	}
 
 	cmd.AddCommand(ca, issue)
 	return cmd
 }
 
-func (a *App) writePKI(dir string, files []pkiFile) error {
+func (a *App) writePKI(dir string, files []pkiFile) (err error) {
 	for _, f := range files {
 		p := filepath.Join(dir, f.name)
-		_, err := os.Lstat(p)
+		_, err = os.Lstat(p)
 		if err == nil {
 			return fmt.Errorf("%s already exists", p)
 		}
@@ -130,28 +135,36 @@ func (a *App) writePKI(dir string, files []pkiFile) error {
 			return err
 		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
 	var written []string
 	for _, f := range files {
-		p := filepath.Join(dir, f.name)
-		if err := writeNew(p, f.data, f.mode); err != nil {
+		if err = writeNew(root, f.name, f.data, f.mode); err != nil {
 			for _, w := range written {
-				os.Remove(w)
+				err = errors.Join(err, root.Remove(w))
 			}
 			return err
 		}
-		written = append(written, p)
+		written = append(written, f.name)
 	}
-	for _, p := range written {
-		fmt.Fprintf(a.deps.Stdout, "wrote %s\n", p)
+	for _, name := range written {
+		if _, err = fmt.Fprintf(a.deps.Stdout, "wrote %s\n", filepath.Join(dir, name)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func writeNew(path string, data []byte, mode os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+func writeNew(root *os.Root, name string, data []byte, mode os.FileMode) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
@@ -159,11 +172,20 @@ func writeNew(path string, data []byte, mode os.FileMode) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, f.Close())
 	if err != nil {
-		os.Remove(path)
+		return errors.Join(err, root.Remove(name))
 	}
-	return err
+	return nil
+}
+
+func readFileIn(dir, name string) (b []byte, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return root.ReadFile(name)
 }

@@ -271,7 +271,9 @@ func TestVerifyRecordRejectsBadContent(t *testing.T) {
 	}
 	body, _ := EncodeRecord(testRecord(1, "", trust))
 	var m map[string]any
-	json.Unmarshal(body, &m)
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatal(err)
+	}
 	m["extra"] = true
 	extra, _ := json.Marshal(m)
 	if _, err := VerifyRecord(trust, signBody(t, extra, a)); err == nil {
@@ -376,11 +378,11 @@ func TestVerifyChainMLDSASigners(t *testing.T) {
 	}
 
 	r3one := signRecord(t, testRecord(3, BodyHash(r2.Body), next), d)
-	if _, err := VerifyChain(boot, []api.SignedRecord{r1, r2, r3one}, nil); !errors.Is(err, ErrNotEnoughSignatures) {
+	if _, err = VerifyChain(boot, []api.SignedRecord{r1, r2, r3one}, nil); !errors.Is(err, ErrNotEnoughSignatures) {
 		t.Fatalf("record 3 with one of two signers: %v", err)
 	}
 	r3old := signRecord(t, testRecord(3, BodyHash(r2.Body), next), a, b)
-	if _, err := VerifyChain(boot, []api.SignedRecord{r1, r2, r3old}, nil); !errors.Is(err, ErrNotEnoughSignatures) {
+	if _, err = VerifyChain(boot, []api.SignedRecord{r1, r2, r3old}, nil); !errors.Is(err, ErrNotEnoughSignatures) {
 		t.Fatalf("record 3 signed by the rotated-out signers: %v", err)
 	}
 

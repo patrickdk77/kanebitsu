@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,19 +68,35 @@ func TestDeriveECDHESMatchesGoJose(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := josecipher.DeriveECDHES("A256GCM", []byte("u"), []byte("v"), a, &b.PublicKey, 32)
-	if got := DeriveECDHES(z, "A256GCM", []byte("u"), []byte("v"), 32); !bytes.Equal(got, want) {
+	got, err := DeriveECDHES(z, "A256GCM", []byte("u"), []byte("v"), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
 		t.Fatal("Concat KDF output differs from go-jose")
 	}
 }
 
 func TestStockTangKeyThumbprints(t *testing.T) {
-	files, err := filepath.Glob("../../testdata/tangkeys/*.jwk")
+	root, err := os.OpenRoot(filepath.Join("..", "..", "testdata", "tangkeys"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cerr := root.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+	})
+	files, err := fs.Glob(root.FS(), "*.jwk")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no test keys: %v", err)
 	}
-	hidden, _ := filepath.Glob("../../testdata/tangkeys/.*.jwk")
+	hidden, err := fs.Glob(root.FS(), ".*.jwk")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, f := range append(files, hidden...) {
-		b, err := os.ReadFile(f)
+		b, err := root.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +127,7 @@ func TestStockTangKeyThumbprints(t *testing.T) {
 
 func payloadFor(t *testing.T, sign []*ecdsa.PrivateKey, exch *ecdsa.PrivateKey) []byte {
 	t.Helper()
-	var keys []json.RawMessage
+	keys := make([]json.RawMessage, 0, len(sign)+1)
 	for _, k := range sign {
 		b, err := PublicJWK(&k.PublicKey, AlgSign, OpVerify)
 		if err != nil {
@@ -161,7 +178,7 @@ func TestAdvertisementSignatures(t *testing.T) {
 			Protected string `json:"protected"`
 		} `json:"signatures"`
 	}
-	if err := json.Unmarshal(adv, &hdr); err != nil || len(hdr.Signatures) != 2 {
+	if err = json.Unmarshal(adv, &hdr); err != nil || len(hdr.Signatures) != 2 {
 		t.Fatalf("want general JWS with 2 signatures: %v", err)
 	}
 
@@ -234,10 +251,12 @@ func TestKEMKeyEncoding(t *testing.T) {
 	}
 	other, _ := mlkem.GenerateKey768()
 	var m map[string]string
-	_ = json.Unmarshal(priv, &m)
+	if err = json.Unmarshal(priv, &m); err != nil {
+		t.Fatal(err)
+	}
 	m["pub"] = base64.RawURLEncoding.EncodeToString(other.EncapsulationKey().Bytes())
 	mixed, _ := json.Marshal(m)
-	if _, err := ParseKEMPrivate(mixed); err == nil {
+	if _, err = ParseKEMPrivate(mixed); err == nil {
 		t.Fatal("accepted a kem key whose pub does not match priv")
 	}
 	_, ct := ek.Encapsulate()

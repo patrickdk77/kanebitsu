@@ -124,7 +124,7 @@ func TestHardenTurnsOffDumpable(t *testing.T) {
 		}
 		return
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHardenTurnsOffDumpable$", "-test.count=1", "-test.v")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHardenTurnsOffDumpable$", "-test.count=1", "-test.v") //nolint:gosec // re-runs the test binary as a child to check PR_SET_DUMPABLE
 	cmd.Env = append(os.Environ(), hardenChildEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "--- PASS: TestHardenTurnsOffDumpable") {
@@ -138,7 +138,9 @@ func TestHardenTurnsOffDumpable(t *testing.T) {
 func TestTangServers(t *testing.T) {
 	dir := t.TempDir()
 	for _, n := range []string{"ca.pem", "tls.crt", "tls.key"} {
-		os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o600)
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	base := "cluster: c1\nnode: m1\nbootstrapSigners: {threshold: 1, keys: [{id: a, type: ssh, public: k}]}\n"
 	pin := strings.Repeat("0a", 32)

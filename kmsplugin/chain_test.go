@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"slices"
@@ -104,7 +105,8 @@ func TestPushRollbackAndOtherClusterRefused(t *testing.T) {
 	ext := b.add(ns, k1)
 	e.gens.set(5)
 	_, err := e.p.Push(ext)
-	if he, ok := err.(*httpError); !ok || he.code != http.StatusConflict {
+	var he *httpError
+	if !errors.As(err, &he) || he.code != http.StatusConflict {
 		t.Fatalf("rollback push: %v", err)
 	}
 
@@ -160,13 +162,16 @@ func TestGenerationStoredAfterTheChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := e.p.Push(b.add(ns, k1))
-	if he, ok := err.(*httpError); !ok || he.code != http.StatusInternalServerError {
+	var he *httpError
+	if !errors.As(err, &he) || he.code != http.StatusInternalServerError {
 		t.Fatalf("push with an unwritable chain.json: %v", err)
 	}
 	if g, _ := e.gens.Load(); g != 2 {
 		t.Fatalf("a chain that never reached the disk moved the generation store to %d", g)
 	}
-	os.Remove(e.p.chainPath())
+	if err = os.Remove(e.p.chainPath()); err != nil {
+		t.Fatal(err)
+	}
 
 	ahead := newEnv(t, f, b.add(ns, k1), nil)
 	ahead.gens.set(2)
@@ -307,7 +312,9 @@ func TestStoredChainSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	var back api.ChainResponse
-	json.Unmarshal(raw, &back)
+	if err = json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
 	if !sameChain(e.storedChain(), back.Chain) {
 		t.Fatal("chain file does not round-trip")
 	}

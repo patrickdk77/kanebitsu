@@ -2,7 +2,9 @@ package driver
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,9 +49,9 @@ func statePath(stateDir, id string) string {
 	return filepath.Join(volumesDir(stateDir), id+".json")
 }
 
-func saveState(stateDir string, st volumeState) error {
+func saveState(stateDir string, st volumeState) (err error) {
 	dir := volumesDir(stateDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
@@ -61,32 +63,43 @@ func saveState(stateDir string, st volumeState) error {
 		return err
 	}
 	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := f.Write(append(b, '\n')); err != nil {
-		f.Close()
+	defer func() {
+		if rerr := os.Remove(tmp); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			err = errors.Join(err, rerr)
+		}
+	}()
+	if _, err = f.Write(append(b, '\n')); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err = f.Sync(); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err = f.Close(); err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
+	if err = os.Rename(tmp, statePath(stateDir, st.VolumeID)); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, statePath(stateDir, st.VolumeID)); err != nil {
-		return err
-	}
-	d, err := os.Open(dir)
+	d, err := os.Open(filepath.Clean(dir))
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() {
+		err = errors.Join(err, d.Close())
+	}()
 	return d.Sync()
 }
 
-func loadState(path string) (volumeState, error) {
-	var st volumeState
-	b, err := os.ReadFile(path)
+func loadState(dir, name string) (st volumeState, err error) {
+	path := filepath.Join(dir, name)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return st, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	b, err := root.ReadFile(name)
 	if err != nil {
 		return st, err
 	}

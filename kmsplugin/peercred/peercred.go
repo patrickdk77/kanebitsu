@@ -36,18 +36,24 @@ func (l *Listener) Accept() (net.Conn, error) {
 		uc, ok := c.(*net.UnixConn)
 		if !ok {
 			l.log.Warn("closing non-unix connection", "addr", l.Addr().String())
-			c.Close()
+			if cerr := c.Close(); cerr != nil {
+				l.log.Warn("close refused connection", "addr", l.Addr().String(), "error", cerr)
+			}
 			continue
 		}
 		cred, err := Get(uc)
 		if err != nil {
 			l.log.Warn("closing connection without peer credentials", "addr", l.Addr().String(), "error", err)
-			c.Close()
+			if cerr := c.Close(); cerr != nil {
+				l.log.Warn("close refused connection", "addr", l.Addr().String(), "error", cerr)
+			}
 			continue
 		}
 		if !slices.Contains(l.allow, cred.Uid) {
 			l.log.Warn("closing connection from a uid not allowed", "addr", l.Addr().String(), "uid", cred.Uid, "pid", cred.Pid)
-			c.Close()
+			if cerr := c.Close(); cerr != nil {
+				l.log.Warn("close refused connection", "addr", l.Addr().String(), "error", cerr)
+			}
 			continue
 		}
 		return c, nil
@@ -82,7 +88,7 @@ func ListenUnix(path string, mode, dirMode os.FileMode) (*net.UnixListener, erro
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("%s exists and is not a socket", path)
 		}
-		if err := os.Remove(path); err != nil {
+		if err = os.Remove(path); err != nil {
 			return nil, err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -94,8 +100,7 @@ func ListenUnix(path string, mode, dirMode os.FileMode) (*net.UnixListener, erro
 	}
 	ln.SetUnlinkOnClose(true)
 	if err := os.Chmod(path, mode); err != nil {
-		ln.Close()
-		return nil, err
+		return nil, errors.Join(err, ln.Close())
 	}
 	return ln, nil
 }

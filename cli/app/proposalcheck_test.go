@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -73,7 +74,7 @@ func TestProposalMatchesAction(t *testing.T) {
 		says   string
 		extra  []tamper
 	}{
-		{"stage", []string{"key", "stage", "--policy", "2 of [tpm:m3, tang:https://t.example/?thp=x, 1 of [age:age1abc, password:ops]]"}, []string{"pw", "pw"},
+		{"stage", []string{"key", "stage", "--policy", "2 of [tpm:m3, tang:https://t.example/?thp=x, 1 of [age:age1pq1abc, password:ops]]"}, []string{"pw", "pw"},
 			"stage key k", []tamper{
 				{"a new key with another thp", func(r *api.Record, _ fixtureIDs) { leafOf(lastKey(r), "tang-0").Params["thp"] = "evil" }},
 				{"a new key with a lowered threshold", func(r *api.Record, _ fixtureIDs) { lastKey(r).Policy.Threshold = 1 }},
@@ -111,7 +112,7 @@ func TestProposalMatchesAction(t *testing.T) {
 		{"drop", []string{"key", "drop", "STAGED"}, nil, "drop key", []tamper{
 			{"the active key dropped too", func(r *api.Record, _ fixtureIDs) { r.Keys = nil }},
 		}},
-		{"add-slot", []string{"slot", "add", "ACTIVE", "--parent", "r.1", "age:age1new"}, nil, "add slot age-1", []tamper{
+		{"add-slot", []string{"slot", "add", "ACTIVE", "--parent", "r.1", "age:age1pq1new"}, nil, "add slot age-1", []tamper{
 			{"a slot for another recipient", func(r *api.Record, ids fixtureIDs) {
 				leafOf(keyByID(r, ids.active), "age-1").Params["recipient"] = "age1evil"
 			}},
@@ -155,7 +156,8 @@ func TestProposalMatchesAction(t *testing.T) {
 			p.tamper = func(r *api.Record) { tm.f(r, ids) }
 		}
 		rep := strings.NewReplacer("ACTIVE", active, "STAGED", staged)
-		full := []string{"--master", p.url, "--signer-ssh-key-file", alice.keyFile, "--signer-id", "alice"}
+		full := make([]string, 0, 6+len(args))
+		full = append(full, "--master", p.url, "--signer-ssh-key-file", alice.keyFile, "--signer-id", "alice")
 		for _, a := range args {
 			full = append(full, rep.Replace(a))
 		}
@@ -232,17 +234,19 @@ func TestRecordSignChecksTheChange(t *testing.T) {
 		return append([]string{"--master", p.url, "--signer-ssh-key-file", a.keyFile, "--signer-id", a.id}, args...)
 	}
 	file := filepath.Join(t.TempDir(), "next.json")
-	r := runCLI(t, Deps{}, as(alice, "slot", "add", active, "--parent", "r.1", "age:age1new", "--out", file)...)
+	r := runCLI(t, Deps{}, as(alice, "slot", "add", active, "--parent", "r.1", "age:age1pq1new", "--out", file)...)
 	if r.code != 0 || !strings.Contains(r.out, "add slot age-1") {
 		t.Fatalf("propose: %d %q %s", r.code, r.out, r.err)
 	}
 	r = runCLI(t, Deps{}, as(bob, "record", "sign", file)...)
-	if r.code != 0 || !strings.Contains(r.out, "key "+active+": add slot age-1 (age:age1new) as node r.1.2, so group r.1 becomes 1 of 3") {
+	if r.code != 0 || !strings.Contains(r.out, "key "+active+": add slot age-1 (age:age1pq1new) as node r.1.2, so group r.1 becomes 1 of 3") {
 		t.Fatalf("record sign: %d %q %s", r.code, r.out, r.err)
 	}
 
 	chainFile := filepath.Join(t.TempDir(), "chain.json")
-	os.WriteFile(chainFile, must(json.Marshal(api.ChainResponse{Chain: p.chain})), 0o600)
+	if ferr := os.WriteFile(chainFile, must(json.Marshal(api.ChainResponse{Chain: p.chain})), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
 	r = runCLI(t, Deps{}, "--signer-ssh-key-file", carol.keyFile, "--signer-id", "carol", "record", "sign", "--chain", chainFile, file)
 	if r.code != 0 || !strings.Contains(r.out, "add slot age-1") {
 		t.Fatalf("record sign --chain: %d %q %s", r.code, r.out, r.err)
@@ -254,7 +258,9 @@ func TestRecordSignChecksTheChange(t *testing.T) {
 
 	sr, _ := readSigned(file)
 	var first api.Record
-	json.Unmarshal(g.Body, &first)
+	if jerr := json.Unmarshal(g.Body, &first); jerr != nil {
+		t.Fatal(jerr)
+	}
 	for _, tm := range []struct {
 		name, want string
 		f          func(r *api.Record)
@@ -266,11 +272,15 @@ func TestRecordSignChecksTheChange(t *testing.T) {
 		{"no change", "changes nothing", func(r *api.Record) { r.Keys = first.Keys }},
 	} {
 		var rec api.Record
-		json.Unmarshal(sr.Body, &rec)
+		if jerr := json.Unmarshal(sr.Body, &rec); jerr != nil {
+			t.Fatal(jerr)
+		}
 		tm.f(&rec)
 		bad := api.SignedRecord{Body: must(json.Marshal(rec)), Signatures: sr.Signatures}
 		badFile := filepath.Join(t.TempDir(), "bad.json")
-		writeSigned(badFile, bad)
+		if werr := writeSigned(badFile, bad); werr != nil {
+			t.Fatal(werr)
+		}
 		r := runCLI(t, Deps{}, as(carol, "record", "sign", badFile)...)
 		if r.code == 0 || !strings.Contains(r.err, "refused") || !strings.Contains(r.err, tm.want) {
 			t.Errorf("record sign with %s: %d %q %s", tm.name, r.code, r.out, r.err)
@@ -341,7 +351,7 @@ func TestAddSlotFollowsNextIndex(t *testing.T) {
 		p := newFakePlugin(t, "m1", ss, g)
 		p.tamper = tm
 		return runCLI(t, Deps{}, "--master", p.url, "--signer-ssh-key-file", alice.keyFile, "--signer-id", "alice",
-			"slot", "add", active, "--parent", "r.1", "age:age1new"), p
+			"slot", "add", active, "--parent", "r.1", "age:age1pq1new"), p
 	}
 	r, p := run(nil)
 	if r.code != 0 || !strings.Contains(r.out, "as node r.1.5") || len(p.pushes) != 1 {
@@ -391,19 +401,27 @@ func TestProposalsVerifyTheChain(t *testing.T) {
 
 	file := filepath.Join(t.TempDir(), "next.json")
 	var rec api.Record
-	json.Unmarshal(g2.Body, &rec)
-	writeSigned(file, signedRecord(t, rec))
+	if jerr := json.Unmarshal(g2.Body, &rec); jerr != nil {
+		t.Fatal(jerr)
+	}
+	if werr := writeSigned(file, signedRecord(t, rec)); werr != nil {
+		t.Fatal(werr)
+	}
 	r := runCLI(t, Deps{}, append(append([]string{"--master", master.url}, signer...), "record", "sign", file)...)
 	if got, _ := readSigned(file); r.code == 0 || !strings.Contains(r.err, older) || len(got.Signatures) != 0 {
 		t.Errorf("record sign on a truncated chain: %d %s, %d signatures", r.code, r.err, len(got.Signatures))
 	}
 	chainFile := filepath.Join(t.TempDir(), "chain.json")
-	os.WriteFile(chainFile, must(json.Marshal(api.ChainResponse{Chain: []api.SignedRecord{g1}})), 0o600)
-	r = runCLI(t, Deps{}, append(signer, "record", "sign", "--chain", chainFile, file)...)
+	if ferr := os.WriteFile(chainFile, must(json.Marshal(api.ChainResponse{Chain: []api.SignedRecord{g1}})), 0o600); ferr != nil {
+		t.Fatal(ferr)
+	}
+	r = runCLI(t, Deps{}, slices.Concat(signer, []string{"record", "sign", "--chain", chainFile, file})...)
 	if got, _ := readSigned(file); r.code == 0 || !strings.Contains(r.err, older) || len(got.Signatures) != 0 {
 		t.Errorf("record sign --chain on a truncated chain: %d %s, %d signatures", r.code, r.err, len(got.Signatures))
 	}
-	writeSigned(file, signedRecord(t, rec, alice))
+	if werr := writeSigned(file, signedRecord(t, rec, alice)); werr != nil {
+		t.Fatal(werr)
+	}
 	refused("record push on a truncated chain", older, runCLI(t, Deps{}, append(append([]string{"--master", master.url}, signer...), "record", "push", file)...))
 
 	master.setChain()
@@ -427,5 +445,60 @@ func TestProposalsVerifyTheChain(t *testing.T) {
 	r = runCLI(t, Deps{}, append(append([]string{"--master", other.url}, signer...), "init", "--policy", "tpm:m1", "--signers", writeSignerSet(t, ss))...)
 	if r.code == 0 || !strings.Contains(r.err, `the record is for cluster "dev", the config names "prod"`) || len(other.pushes) != 0 {
 		t.Errorf("init proposal for another cluster: %d %s", r.code, r.err)
+	}
+}
+
+func TestProposalsRefuseX25519Age(t *testing.T) {
+	isolate(t)
+	alice, bob := newAdmin(t, "alice"), newAdmin(t, "bob")
+	ss := signerSet(1, alice, bob)
+	trustSigners(t, ss)
+	const x25519 = "age152mrkrlg83nvnt2yjwmnae777u9pcxerk4s9hsadlwh8axt7muks3fu3v9"
+	const want = "X25519 age recipients (age1...) are not post-quantum: use an age1pq1 recipient"
+	signer := func(a admin) []string {
+		return []string{"--signer-ssh-key-file", a.keyFile, "--signer-id", a.id}
+	}
+
+	p0 := newFakePlugin(t, "m1", ss)
+	args := append(append([]string{"--master", p0.url}, signer(alice)...), "init", "--policy", "1 of [tpm:m1, age:"+x25519+"]", "--signers", writeSignerSet(t, ss))
+	if r := runCLI(t, Deps{}, args...); r.code == 0 || !strings.Contains(r.err, want) || len(p0.proposals) != 0 {
+		t.Errorf("init: %d %q %s, %d proposals", r.code, r.out, r.err, len(p0.proposals))
+	}
+
+	g := genesis(t, ss, alice)
+	active, _ := recordKeys(t, g)
+	p := newFakePlugin(t, "m1", ss, g)
+	as := func(a admin, args ...string) []string {
+		return append(append([]string{"--master", p.url}, signer(a)...), args...)
+	}
+	for name, args := range map[string][]string{
+		"stage":    {"key", "stage", "--policy", "1 of [tpm:m1, age:" + x25519 + "]"},
+		"add-slot": {"slot", "add", active, "--parent", "r.1", "age:" + x25519},
+	} {
+		args = append(args, "--out", filepath.Join(t.TempDir(), name+".json"))
+		if r := runCLI(t, Deps{}, as(alice, args...)...); r.code == 0 || !strings.Contains(r.err, want) || len(p.proposals) != 0 {
+			t.Errorf("%s: %d %q %s, %d proposals", name, r.code, r.out, r.err, len(p.proposals))
+		}
+	}
+
+	file := filepath.Join(t.TempDir(), "next.json")
+	if r := runCLI(t, Deps{}, as(alice, "slot", "add", active, "--parent", "r.1", "age:age1pq1new", "--out", file)...); r.code != 0 {
+		t.Fatalf("propose: %d %q %s", r.code, r.out, r.err)
+	}
+	sr, err := readSigned(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec api.Record
+	if jerr := json.Unmarshal(sr.Body, &rec); jerr != nil {
+		t.Fatal(jerr)
+	}
+	leafOf(keyByID(&rec, active), "age-1").Params["recipient"] = x25519
+	bad := filepath.Join(t.TempDir(), "x25519.json")
+	if werr := writeSigned(bad, api.SignedRecord{Body: must(json.Marshal(rec)), Signatures: sr.Signatures}); werr != nil {
+		t.Fatal(werr)
+	}
+	if r := runCLI(t, Deps{}, as(bob, "record", "sign", bad)...); r.code == 0 || !strings.Contains(r.err, want) {
+		t.Errorf("record sign of an X25519 age slot: %d %q %s", r.code, r.out, r.err)
 	}
 }

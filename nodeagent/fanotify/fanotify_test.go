@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -90,8 +92,8 @@ func TestServeAlwaysAllows(t *testing.T) {
 
 func encodeEvent(t *testing.T, buf *bytes.Buffer, m unix.FanotifyEventMetadata) {
 	t.Helper()
-	m.Event_len = uint32(metadataSize)
-	m.Metadata_len = uint16(metadataSize)
+	m.Event_len = unix.FAN_EVENT_METADATA_LEN
+	m.Metadata_len = unix.FAN_EVENT_METADATA_LEN
 	m.Vers = unix.FANOTIFY_METADATA_VERSION
 	if err := binary.Write(buf, binary.NativeEndian, m); err != nil {
 		t.Fatal(err)
@@ -103,23 +105,34 @@ func TestParseRespondsToEveryPermissionEvent(t *testing.T) {
 	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(p[0])
-	defer unix.Close(p[1])
+	for _, fd := range p {
+		defer func() {
+			if cerr := unix.Close(fd); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+	}
 	n := &Notifier{fd: p[1], log: quietLog()}
 
-	var evFds []int
+	evFds := make([]int, 0, 3)
+	ev32 := make([]int32, 0, 3)
 	for range 3 {
 		fd, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
+		fd32, err := eventFd(fd)
+		if err != nil {
+			t.Fatal(err)
+		}
 		evFds = append(evFds, fd)
+		ev32 = append(ev32, fd32)
 	}
 	var buf bytes.Buffer
-	encodeEvent(t, &buf, unix.FanotifyEventMetadata{Mask: unix.FAN_OPEN_PERM, Fd: int32(evFds[0]), Pid: 10})
+	encodeEvent(t, &buf, unix.FanotifyEventMetadata{Mask: unix.FAN_OPEN_PERM, Fd: ev32[0], Pid: 10})
 	encodeEvent(t, &buf, unix.FanotifyEventMetadata{Mask: unix.FAN_Q_OVERFLOW, Fd: unix.FAN_NOFD})
-	encodeEvent(t, &buf, unix.FanotifyEventMetadata{Mask: unix.FAN_OPEN_PERM, Fd: int32(evFds[1]), Pid: 11})
-	encodeEvent(t, &buf, unix.FanotifyEventMetadata{Mask: unix.FAN_OPEN, Fd: int32(evFds[2]), Pid: 12})
+	encodeEvent(t, &buf, unix.FanotifyEventMetadata{Mask: unix.FAN_OPEN_PERM, Fd: ev32[1], Pid: 11})
+	encodeEvent(t, &buf, unix.FanotifyEventMetadata{Mask: unix.FAN_OPEN, Fd: ev32[2], Pid: 12})
 
 	var mu sync.Mutex
 	var handled []int32
@@ -147,9 +160,9 @@ func TestParseRespondsToEveryPermissionEvent(t *testing.T) {
 		}
 		got[r.Fd] = r.Response
 	}
-	for _, fd := range evFds[:2] {
-		if got[int32(fd)] != unix.FAN_ALLOW {
-			t.Errorf("fd %d: response %v, want FAN_ALLOW", fd, got[int32(fd)])
+	for _, fd := range ev32[:2] {
+		if got[fd] != unix.FAN_ALLOW {
+			t.Errorf("fd %d: response %v, want FAN_ALLOW", fd, got[fd])
 		}
 	}
 	for _, fd := range evFds {
@@ -162,18 +175,29 @@ func TestParseRespondsToEveryPermissionEvent(t *testing.T) {
 func TestParseRejectsMalformedEvents(t *testing.T) {
 	n := &Notifier{fd: -1, log: quietLog()}
 	var bad bytes.Buffer
-	m := unix.FanotifyEventMetadata{Event_len: uint32(metadataSize), Metadata_len: uint16(metadataSize), Vers: 2, Fd: unix.FAN_NOFD}
-	binary.Write(&bad, binary.NativeEndian, m)
+	m := unix.FanotifyEventMetadata{Event_len: unix.FAN_EVENT_METADATA_LEN, Metadata_len: unix.FAN_EVENT_METADATA_LEN, Vers: 2, Fd: unix.FAN_NOFD}
+	if err := binary.Write(&bad, binary.NativeEndian, m); err != nil {
+		t.Fatal(err)
+	}
 	if err := n.parse(bad.Bytes(), func(Event) {}); err == nil {
 		t.Errorf("wrong metadata version accepted")
 	}
 	bad.Reset()
 	m.Vers = unix.FANOTIFY_METADATA_VERSION
 	m.Event_len = 1000
-	binary.Write(&bad, binary.NativeEndian, m)
+	if err := binary.Write(&bad, binary.NativeEndian, m); err != nil {
+		t.Fatal(err)
+	}
 	if err := n.parse(bad.Bytes(), func(Event) {}); err == nil {
 		t.Errorf("event length past the buffer accepted")
 	}
+}
+
+func eventFd(fd int) (int32, error) {
+	if fd < 0 || fd > math.MaxInt32 {
+		return 0, fmt.Errorf("fd %d is out of range", fd)
+	}
+	return int32(fd), nil
 }
 
 type fdReader int

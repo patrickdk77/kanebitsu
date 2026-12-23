@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"filippo.io/age"
@@ -31,10 +33,10 @@ func runTestAgePlugin() int {
 		return 1
 	}
 	p.HandleRecipient(func(data []byte) (age.Recipient, error) {
-		return age.ParseX25519Recipient(string(data))
+		return age.ParseHybridRecipient(string(data))
 	})
 	p.HandleIdentity(func(data []byte) (age.Identity, error) {
-		return age.ParseX25519Identity(string(data))
+		return age.ParseHybridIdentity(string(data))
 	})
 	return p.Main()
 }
@@ -62,26 +64,41 @@ func writeIdentityFile(t *testing.T, lines ...string) string {
 	return p
 }
 
-func TestAgeRoundTripX25519(t *testing.T) {
-	id, err := age.GenerateX25519Identity()
+const (
+	x25519TestIdentity      = "AGE-SECRET-KEY-1H6ZDEC5SED8CR9YVWFUL5ADSSJ0HDZ7AZUFJEY3ZFTP56S8SFHFQPGCUPC"
+	x25519OtherTestIdentity = "AGE-SECRET-KEY-1H933NNREAUKCMUSDDMC778NA4V6MFHKJKJ7SJ4Q4DXDQ53YUDWFQM726DL"
+)
+
+func parseX25519TestIdentity(t *testing.T, s string) *age.X25519Identity {
+	t.Helper()
+	id, err := age.ParseX25519Identity(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := NewAgeSlot()
-	if s.Type() != api.SlotTypeAge {
-		t.Fatalf("type %q", s.Type())
+	return id
+}
+
+func TestAgeWrapRefusesX25519(t *testing.T) {
+	r := parseX25519TestIdentity(t, x25519TestIdentity).Recipient().String()
+	w, err := NewAgeSlot().Wrap(context.Background(), ageRequest(r), []byte("secret"), nil)
+	if err == nil || !strings.Contains(err.Error(), "X25519 age recipients (age1...) are not post-quantum: use an age1pq1 recipient") {
+		t.Fatalf("wrap to X25519 recipient %s: %d bytes, %v", r, len(w), err)
 	}
+}
+
+func TestAgeOpensX25519Slot(t *testing.T) {
+	id := parseX25519TestIdentity(t, x25519TestIdentity)
 	req := ageRequest(id.Recipient().String())
 	secret := []byte("0123456789abcdef0123456789abcdef")
-	w, err := s.Wrap(context.Background(), req, secret, nil)
+	pt, err := bindAAD(req.AAD(), secret)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.HasPrefix(w, []byte("age-encryption.org/v1\n")) {
-		t.Fatalf("wrapped is not a binary age file: %q", w[:min(len(w), 30)])
-	}
-	idFile := writeIdentityFile(t, id.String())
-	got, err := AgeDecrypt([]string{idFile}, req, w)
+	var w bytes.Buffer
+	encryptTo(t, &w, id.Recipient(), pt)
+
+	idFile := writeIdentityFile(t, x25519TestIdentity)
+	got, err := AgeDecrypt([]string{idFile}, req, w.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,12 +106,11 @@ func TestAgeRoundTripX25519(t *testing.T) {
 		t.Fatalf("got %x", got)
 	}
 
-	other, _ := age.GenerateX25519Identity()
-	otherFile := writeIdentityFile(t, other.String())
-	if _, err := AgeDecrypt([]string{otherFile}, req, w); err == nil {
+	otherFile := writeIdentityFile(t, x25519OtherTestIdentity)
+	if _, err = AgeDecrypt([]string{otherFile}, req, w.Bytes()); err == nil {
 		t.Fatal("decrypted with the wrong identity")
 	}
-	got, err = AgeDecrypt([]string{otherFile, idFile}, req, w)
+	got, err = AgeDecrypt([]string{otherFile, idFile}, req, w.Bytes())
 	if err != nil || !bytes.Equal(got, secret) {
 		t.Fatalf("second identity file not tried: %v", err)
 	}
@@ -105,10 +121,17 @@ func TestAgeRoundTripHybrid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s := NewAgeSlot()
+	if s.Type() != api.SlotTypeAge {
+		t.Fatalf("type %q", s.Type())
+	}
 	req := ageRequest(id.Recipient().String())
-	w, err := NewAgeSlot().Wrap(context.Background(), req, []byte("pq secret"), nil)
+	w, err := s.Wrap(context.Background(), req, []byte("pq secret"), nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(w, []byte("age-encryption.org/v1\n")) {
+		t.Fatalf("wrapped is not a binary age file: %q", w[:min(len(w), 30)])
 	}
 	got, err := AgeDecrypt([]string{writeIdentityFile(t, id.String())}, req, w)
 	if err != nil || string(got) != "pq secret" {
@@ -117,7 +140,10 @@ func TestAgeRoundTripHybrid(t *testing.T) {
 }
 
 func TestAgeWrongAAD(t *testing.T) {
-	id, _ := age.GenerateX25519Identity()
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
 	req := ageRequest(id.Recipient().String())
 	w, err := NewAgeSlot().Wrap(context.Background(), req, []byte("secret"), nil)
 	if err != nil {
@@ -137,23 +163,36 @@ func TestAgeWrongAAD(t *testing.T) {
 	}
 
 	var forged bytes.Buffer
-	enc, _ := age.Encrypt(&forged, id.Recipient())
-	enc.Write([]byte{0x00, 0x05, 'h', 'e', 'l', 'l', 'o', 's'})
-	enc.Close()
+	encryptTo(t, &forged, id.Recipient(), []byte{0x00, 0x05, 'h', 'e', 'l', 'l', 'o', 's'})
 	if _, err := AgeDecrypt([]string{idFile}, req, forged.Bytes()); err == nil {
 		t.Error("decrypted a payload with a foreign AAD")
 	}
 	forged.Reset()
-	enc, _ = age.Encrypt(&forged, id.Recipient())
-	enc.Write([]byte{0xff, 0xff, 'x'})
-	enc.Close()
+	encryptTo(t, &forged, id.Recipient(), []byte{0xff, 0xff, 'x'})
 	if _, err := AgeDecrypt([]string{idFile}, req, forged.Bytes()); err == nil {
 		t.Error("decrypted a payload with a truncated AAD")
 	}
 }
 
+func encryptTo(t *testing.T, dst io.Writer, r age.Recipient, pt []byte) {
+	t.Helper()
+	enc, err := age.Encrypt(dst, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = enc.Write(pt); err != nil {
+		t.Fatal(err)
+	}
+	if err = enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAgeUnwrapNeedsOperator(t *testing.T) {
-	id, _ := age.GenerateX25519Identity()
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
 	req := ageRequest(id.Recipient().String())
 	s := NewAgeSlot()
 	w, err := s.Wrap(context.Background(), req, []byte("secret"), nil)
@@ -161,7 +200,7 @@ func TestAgeUnwrapNeedsOperator(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, op := range []*api.OperatorInput{nil, {}, {Passphrase: []byte("pw")}} {
-		if _, err := s.Unwrap(context.Background(), req, w, op); !errors.Is(err, api.ErrOperatorRequired) {
+		if _, err = s.Unwrap(context.Background(), req, w, op); !errors.Is(err, api.ErrOperatorRequired) {
 			t.Fatalf("op %+v: err = %v, want ErrOperatorRequired", op, err)
 		}
 	}
@@ -202,7 +241,7 @@ func installTestAgePlugin(t *testing.T) {
 
 func TestAgePluginRoundTrip(t *testing.T) {
 	installTestAgePlugin(t)
-	native, err := age.GenerateX25519Identity()
+	native, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +256,7 @@ func TestAgePluginRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Unwrap(context.Background(), req, w, nil); !errors.Is(err, api.ErrOperatorRequired) {
+	if _, err = s.Unwrap(context.Background(), req, w, nil); !errors.Is(err, api.ErrOperatorRequired) {
 		t.Fatalf("unwrap without secret: %v", err)
 	}
 	idFile := writeIdentityFile(t, identity)
@@ -234,7 +273,10 @@ func TestAgePluginRoundTrip(t *testing.T) {
 
 func TestAgePluginMissing(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	native, _ := age.GenerateX25519Identity()
+	native, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
 	recipient := plugin.EncodeRecipient("kanebitsuabsent", []byte(native.Recipient().String()))
 	if _, err := NewAgeSlot().Wrap(context.Background(), ageRequest(recipient), []byte("x"), nil); err == nil {
 		t.Fatal("wrap to a missing plugin succeeded")

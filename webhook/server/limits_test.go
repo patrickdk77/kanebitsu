@@ -24,7 +24,7 @@ func TestChallengeFloodKeepsUnlocksWorking(t *testing.T) {
 	e := newEnv(t, nil)
 	for i := range 10001 {
 		rr := httptest.NewRecorder()
-		e.srv.handleChallenge(rr, httptest.NewRequest(http.MethodPost, api.WebhookPathChallenge, nil))
+		e.srv.handleChallenge(rr, httptest.NewRequestWithContext(t.Context(), http.MethodPost, api.WebhookPathChallenge, nil))
 		if rr.Code != http.StatusOK {
 			t.Fatalf("challenge %d: %d %s", i+1, rr.Code, rr.Body.String())
 		}
@@ -40,11 +40,11 @@ func TestNonceTampered(t *testing.T) {
 	other := newEnv(t, nil)
 	w := e.wrap(tangslot.AttestTPM, secret)
 	foreign := func() []byte {
-		resp, err := other.client.Post(other.ts.URL+api.WebhookPathChallenge, "", nil)
+		resp, err := doRequest(t, other.client, http.MethodPost, other.ts.URL+api.WebhookPathChallenge, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer closeBody(t, resp)
 		var cr api.ChallengeResponse
 		if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
 			t.Fatal(err)
@@ -78,7 +78,7 @@ func TestNonceTampered(t *testing.T) {
 func (e *env) fillPending(n int, info api.PendingUnlock) []string {
 	e.srv.mu.Lock()
 	defer e.srv.mu.Unlock()
-	var ids []string
+	ids := make([]string, 0, n)
 	for i := range n {
 		id := fmt.Sprintf("fill-%s-%t-%d", info.Context.Node, info.Attested, i)
 		q := info
@@ -136,9 +136,9 @@ func TestPendingCaps(t *testing.T) {
 	}
 }
 
-func countLines(t *testing.T, path string) int {
+func countLines(t *testing.T, root *os.Root, name string) int {
 	t.Helper()
-	b, err := os.ReadFile(path)
+	b, err := root.ReadFile(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0
 	}
@@ -153,14 +153,15 @@ func TestNotifyPool(t *testing.T) {
 	script := filepath.Join(dir, "notify.sh")
 	started := filepath.Join(dir, "started")
 	gate := filepath.Join(dir, "gate")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho x >> \"$1\"\nwhile [ ! -e \"$2\" ]; do sleep 0.05; done\n"), 0o700); err != nil {
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho x >> \"$1\"\nwhile [ ! -e \"$2\" ]; do sleep 0.05; done\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	root := openTestRoot(t, dir)
 	var lb *logBuf
 	e := newEnv(t, func(o *Options) {
 		o.AutoApprove = false
 		o.Hold = time.Minute
-		o.Notify = []string{script, started, gate}
+		o.Notify = []string{"/bin/sh", script, started, gate}
 		lb = captureLog(t, o)
 	})
 	const extra = 3
@@ -178,7 +179,9 @@ func TestNotifyPool(t *testing.T) {
 	hold := func(from, to int) {
 		for i := from; i < to; i++ {
 			held.Go(func() {
-				_, _ = e.srv.hold(ctx, api.PendingUnlock{Attested: true, Context: api.UnlockContext{Cluster: "c1", Node: fmt.Sprintf("n%d", i)}})
+				if _, herr := e.srv.hold(ctx, api.PendingUnlock{Attested: true, Context: api.UnlockContext{Cluster: "c1", Node: fmt.Sprintf("n%d", i)}}); herr != nil && ctx.Err() == nil {
+					t.Error(herr)
+				}
 			})
 		}
 		for i := from; i < to; i++ {
@@ -188,12 +191,12 @@ func TestNotifyPool(t *testing.T) {
 
 	hold(0, notifyWorkers)
 	deadline := time.Now().Add(10 * time.Second)
-	for countLines(t, started) < notifyWorkers && time.Now().Before(deadline) {
+	for countLines(t, root, "started") < notifyWorkers && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	hold(notifyWorkers, total)
 	time.Sleep(300 * time.Millisecond)
-	if n := countLines(t, started); n != notifyWorkers {
+	if n := countLines(t, root, "started"); n != notifyWorkers {
 		t.Errorf("%d notify commands ran at once, want %d", n, notifyWorkers)
 	}
 	if n := strings.Count(lb.String(), "notify queue full"); n != extra {

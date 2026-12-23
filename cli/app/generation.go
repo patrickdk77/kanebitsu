@@ -40,7 +40,7 @@ func (a *App) generationFile(cluster string) (string, error) {
 }
 
 func loadGenerationFile(path string) (uint64, string, error) {
-	b, err := os.ReadFile(path)
+	b, err := readFileIn(filepath.Dir(path), filepath.Base(path))
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, "", nil
 	}
@@ -64,37 +64,40 @@ func loadGenerationFile(path string) (uint64, string, error) {
 	return g, f[1], nil
 }
 
-func writeGenerationFile(path string, gen uint64, hash string) error {
+func writeGenerationFile(path string, gen uint64, hash string) (err error) {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	defer os.Remove(tmp)
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
+	defer func() {
+		if rerr := os.Remove(tmp); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			err = errors.Join(err, rerr)
+		}
+	}()
+	if err = f.Chmod(0o600); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if _, err = fmt.Fprintf(f, "%d %s\n", gen, hash); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err = f.Sync(); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err = f.Close(); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(f, "%d %s\n", gen, hash); err != nil {
-		f.Close()
+	if err = os.Rename(tmp, path); err != nil {
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	d, err := os.Open(dir)
+	d, err := os.Open(filepath.Clean(dir))
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() {
+		err = errors.Join(err, d.Close())
+	}()
 	return d.Sync()
 }
 
@@ -103,7 +106,7 @@ func (a *App) openGenerationFile(cluster string) (string, uint64, string, error)
 	if err != nil {
 		return "", 0, "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", 0, "", fmt.Errorf("generation file: %w", err)
 	}
 	seen, hash, err := loadGenerationFile(path)

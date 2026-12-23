@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -272,7 +273,10 @@ func wrapTree(ctx context.Context, reg api.SlotRegistry, cluster, keyID string, 
 		return wrapLeaf(ctx, reg, cluster, keyID, n.Slot, secret, lookupOp(ops, n.Slot))
 	}
 	groups[n.ID] = secret.Clone()
-	p := groupPoly(secret, n.ID, n.Threshold)
+	p, err := groupPoly(secret, n.ID, n.Threshold)
+	if err != nil {
+		return err
+	}
 	defer wipePoly(p)
 	for i := range n.Children {
 		c := &n.Children[i]
@@ -365,7 +369,13 @@ func (u *unlocker) node(n *api.PolicyNode) (kyber.Scalar, []string, error) {
 		u.errs[n.ID] = err.Error()
 		return nil, nil, err
 	}
-	t := uint32(n.Threshold)
+	th := n.Threshold
+	if th < 0 || th > math.MaxUint32 {
+		err := fmt.Errorf("group %s: threshold %d is out of range", n.ID, th)
+		u.errs[n.ID] = err.Error()
+		return nil, nil, err
+	}
+	t := uint32(th)
 	poly, err := share.RecoverPriPoly(suite, shares, t, t)
 	if err != nil {
 		u.fail(n.ID, err)
@@ -373,7 +383,12 @@ func (u *unlocker) node(n *api.PolicyNode) (kyber.Scalar, []string, error) {
 	}
 	defer wipePoly(poly)
 	secret := poly.Secret().Clone()
-	want := groupPoly(secret, n.ID, n.Threshold)
+	want, err := groupPoly(secret, n.ID, n.Threshold)
+	if err != nil {
+		secret.Zero()
+		u.fail(n.ID, err)
+		return nil, nil, err
+	}
 	defer wipePoly(want)
 	if !want.Equal(poly) {
 		secret.Zero()
@@ -489,8 +504,11 @@ func (u *Unlocked) groupSecret(path []*api.PolicyNode) (kyber.Scalar, error) {
 			s.Zero()
 			return nil, err
 		}
-		next := childShare(s, parent.ID, parent.Threshold, idx)
+		next, err := childShare(s, parent.ID, parent.Threshold, idx)
 		s.Zero()
+		if err != nil {
+			return nil, err
+		}
 		s = next
 	}
 	return s, nil
@@ -529,23 +547,29 @@ func (u *Unlocked) AddSlot(ctx context.Context, reg api.SlotRegistry, cluster st
 	}
 	var idx uint32
 	for _, c := range parent.Children {
-		ci, err := childIndex(parent.ID, c.ID)
-		if err != nil {
-			return err
+		ci, cerr := childIndex(parent.ID, c.ID)
+		if cerr != nil {
+			return cerr
 		}
 		if ci >= idx {
 			idx = ci + 1
 		}
 	}
-	if parent.NextIndex > int(idx) {
-		idx = uint32(parent.NextIndex)
+	if next := parent.NextIndex; next > int(idx) {
+		if next < 0 || next > math.MaxUint32 {
+			return fmt.Errorf("add slot: group %s next index %d is out of range", parent.ID, next)
+		}
+		idx = uint32(next)
 	}
 	gs, err := u.groupSecret(path)
 	if err != nil {
 		return fmt.Errorf("add slot: %w", err)
 	}
-	cs := childShare(gs, parent.ID, parent.Threshold, idx)
+	cs, err := childShare(gs, parent.ID, parent.Threshold, idx)
 	gs.Zero()
+	if err != nil {
+		return fmt.Errorf("add slot: %w", err)
+	}
 	defer cs.Zero()
 	slot := &api.SlotEntry{ID: sid, Type: spec.Type, Params: params}
 	if err := wrapLeaf(ctx, reg, cluster, entry.ID, slot, cs, op); err != nil {

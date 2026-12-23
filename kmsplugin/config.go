@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -19,6 +20,8 @@ import (
 )
 
 const DefaultConfigPath = "/etc/kanebitsu/kms.yaml"
+
+const schemeHTTP = "http"
 
 const (
 	GenerationStoreFile  = "file"
@@ -118,7 +121,7 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 }
 
 func LoadConfig(path string) (*Config, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, err
 	}
@@ -226,15 +229,15 @@ func (s TangServer) validate() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("url: %w", err)
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if (u.Scheme != schemeHTTP && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("url %q must be http or https with a host and no user, query or fragment", s.URL)
 	}
 	port := u.Port()
 	if port == "" {
-		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+		port = map[string]string{schemeHTTP: "80", "https": "443"}[u.Scheme]
 	}
 	key := u.Scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port)
-	if u.Scheme == "http" && (s.CA != "" || s.ServerCertSHA256 != "" || s.Cert != "" || s.Key != "") {
+	if u.Scheme == schemeHTTP && (s.CA != "" || s.ServerCertSHA256 != "" || s.Cert != "" || s.Key != "") {
 		return "", fmt.Errorf("url %q is plain http, so ca, serverCertSHA256, cert and key do not apply", s.URL)
 	}
 	if s.ServerCertSHA256 != "" {

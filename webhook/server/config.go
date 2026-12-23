@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -116,7 +117,7 @@ func (p *PCRValues) UnmarshalJSON(b []byte) error {
 }
 
 func LoadConfig(path string) (*Config, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +358,7 @@ func (m *MasterSource) Chains(ctx context.Context) ([][]api.SignedRecord, error)
 	return chains, nil
 }
 
-func (m *MasterSource) fetch(ctx context.Context, base string) ([]api.SignedRecord, error) {
+func (m *MasterSource) fetch(ctx context.Context, base string) (_ []api.SignedRecord, err error) {
 	u := strings.TrimRight(base, "/") + api.AdminPathChain
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -367,7 +368,9 @@ func (m *MasterSource) fetch(ctx context.Context, base string) ([]api.SignedReco
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s: %s", u, resp.Status)
 	}

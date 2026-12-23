@@ -21,7 +21,7 @@ func TestStateRoundTrip(t *testing.T) {
 		RoleARN:        "arn:aws:iam::111122223333:role/web",
 		Token:          "secret-token-value",
 		TokenExpiry:    time.Now(),
-		Tokens:         map[string]string{"sts.amazonaws.com": "secret-token-value", "api://AzureADTokenExchange": "azure-token-value"},
+		Tokens:         map[string]string{"sts.amazonaws.com": "secret-token-value", "api://AzureADTokenExchange": "azure-token-value"}, //nolint:gosec // test token values, not credentials
 		Annotations:    map[string]string{"azure.workload.identity/client-id": "cid"},
 	}
 	st := volumeState{
@@ -34,7 +34,7 @@ func TestStateRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := statePath(dir, st.VolumeID)
-	raw, err := os.ReadFile(path)
+	raw, err := openTestRoot(t, volumesDir(dir)).ReadFile(st.VolumeID + ".json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestStateRoundTrip(t *testing.T) {
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("state file mode %o", fi.Mode().Perm())
 	}
-	got, err := loadState(path)
+	got, err := loadState(volumesDir(dir), st.VolumeID+".json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestStateRoundTrip(t *testing.T) {
 	if err := saveState(dir, st); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := loadState(path); len(got.Refs) != 1 {
+	if got, _ := loadState(volumesDir(dir), st.VolumeID+".json"); len(got.Refs) != 1 {
 		t.Errorf("overwrite kept %d refs", len(got.Refs))
 	}
 	entries, _ := os.ReadDir(volumesDir(dir))
@@ -85,9 +85,11 @@ func TestLoadStateRejectsBadFiles(t *testing.T) {
 		"relative path": `{"volumeId":"v","targetPath":"t","refs":[]}`,
 		"bad file":      `{"volumeId":"v","targetPath":"/t","refs":[{"id":"a","file":"../a"}]}`,
 	} {
-		p := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".json")
-		os.WriteFile(p, []byte(body), 0o600)
-		if _, err := loadState(p); err == nil {
+		file := strings.ReplaceAll(name, " ", "-") + ".json"
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadState(dir, file); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}

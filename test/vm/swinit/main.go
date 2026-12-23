@@ -20,7 +20,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -64,7 +63,7 @@ func main() {
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func readTests(path string) ([]testBinary, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +105,7 @@ func vmInit() {
 		fmt.Printf("swinit: %v\n", err)
 		return
 	}
-	if err := setupNetwork(peers); err != nil {
+	if err = setupNetwork(peers); err != nil {
 		fmt.Printf("swinit: %v\n", err)
 		return
 	}
@@ -161,7 +160,7 @@ func setup() error {
 		{"devtmpfs", "/dev", "devtmpfs", "mode=0755", syscall.MS_NOSUID},
 		{"tmpfs", workDir, "tmpfs", "size=1g,mode=0755", syscall.MS_NOSUID | syscall.MS_NODEV},
 	} {
-		if err := os.MkdirAll(m.dst, 0o755); err != nil {
+		if err := os.MkdirAll(m.dst, 0o750); err != nil {
 			return err
 		}
 		if err := syscall.Mount(m.src, m.dst, m.typ, m.flags, m.data); err != nil {
@@ -170,39 +169,24 @@ func setup() error {
 	}
 	if fd, err := syscall.Open("/dev/console", syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0); err == nil {
 		for i := 0; i < 3; i++ {
-			syscall.Dup3(fd, i, 0)
+			if err = syscall.Dup3(fd, i, 0); err != nil {
+				return errors.Join(fmt.Errorf("dup /dev/console to fd %d: %w", i, err), syscall.Close(fd))
+			}
 		}
-		syscall.Close(fd)
+		if err = syscall.Close(fd); err != nil {
+			return fmt.Errorf("close /dev/console: %w", err)
+		}
 	}
 	if err := syscall.Setrlimit(syscall.RLIMIT_AS, &syscall.Rlimit{Cur: memLimit, Max: memLimit}); err != nil {
 		return fmt.Errorf("setrlimit RLIMIT_AS: %w", err)
 	}
-	return os.MkdirAll(outDir, 0o755)
-}
-
-type ifreqFlags struct {
-	name  [16]byte
-	flags uint16
-	_     [22]byte
-}
-
-type ifreqAddr struct {
-	name [16]byte
-	addr syscall.RawSockaddrInet4
-	_    [8]byte
-}
-
-func ioctl(fd int, req uintptr, arg unsafe.Pointer) error {
-	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg)); e != 0 {
-		return e
-	}
-	return nil
+	return os.MkdirAll(outDir, 0o750)
 }
 
 // readPeers reads the comma-separated IPv4 addresses run-vm.sh writes for a
 // test set with peer addresses. A missing file means none.
 func readPeers(path string) ([]netip.Addr, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -222,32 +206,40 @@ func readPeers(path string) ([]netip.Addr, error) {
 
 // setupNetwork brings lo up and adds each peer address to it as lo:1, lo:2
 // and so on. The VM has no other interface.
-func setupNetwork(peers []netip.Addr) error {
+func setupNetwork(peers []netip.Addr) (err error) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("socket: %w", err)
 	}
-	defer syscall.Close(fd)
-	var fl ifreqFlags
-	copy(fl.name[:], "lo")
-	if err := ioctl(fd, syscall.SIOCGIFFLAGS, unsafe.Pointer(&fl)); err != nil {
+	defer func() {
+		err = errors.Join(err, syscall.Close(fd))
+	}()
+	fl, err := unix.NewIfreq("lo")
+	if err != nil {
+		return err
+	}
+	if err = unix.IoctlIfreq(fd, unix.SIOCGIFFLAGS, fl); err != nil {
 		return fmt.Errorf("SIOCGIFFLAGS lo: %w", err)
 	}
-	fl.flags |= syscall.IFF_UP
-	if err := ioctl(fd, syscall.SIOCSIFFLAGS, unsafe.Pointer(&fl)); err != nil {
+	fl.SetUint16(fl.Uint16() | unix.IFF_UP)
+	if err = unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, fl); err != nil {
 		return fmt.Errorf("SIOCSIFFLAGS lo: %w", err)
 	}
 	for i, ip := range peers {
+		v4 := ip.As4()
 		for _, step := range []struct {
-			req  uintptr
-			addr [4]byte
-		}{{syscall.SIOCSIFADDR, ip.As4()}, {syscall.SIOCSIFNETMASK, [4]byte{255, 255, 255, 255}}} {
-			var ifr ifreqAddr
-			copy(ifr.name[:], fmt.Sprintf("lo:%d", i+1))
-			ifr.addr.Family = syscall.AF_INET
-			ifr.addr.Addr = step.addr
-			if err := ioctl(fd, step.req, unsafe.Pointer(&ifr)); err != nil {
-				return fmt.Errorf("ioctl %#x lo:%d: %w", step.req, i+1, err)
+			req  uint
+			addr []byte
+		}{{unix.SIOCSIFADDR, v4[:]}, {unix.SIOCSIFNETMASK, []byte{255, 255, 255, 255}}} {
+			ifr, ierr := unix.NewIfreq(fmt.Sprintf("lo:%d", i+1))
+			if ierr != nil {
+				return ierr
+			}
+			if ierr = ifr.SetInet4Addr(step.addr); ierr != nil {
+				return ierr
+			}
+			if ierr = unix.IoctlIfreq(fd, step.req, ifr); ierr != nil {
+				return fmt.Errorf("ioctl %#x lo:%d: %w", step.req, i+1, ierr)
 			}
 		}
 	}
@@ -269,47 +261,61 @@ func isCharDevice(path string) bool {
 }
 
 func writeOut(name, content string) {
-	if err := os.WriteFile(filepath.Join(outDir, name), []byte(content), 0o644); err != nil {
+	if err := writeIn(outDir, name, []byte(content)); err != nil {
 		fmt.Printf("swinit: write %s: %v\n", name, err)
 	}
 }
 
+func writeIn(dir, name string, data []byte) (err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return root.WriteFile(name, data, 0o600)
+}
+
 func emit(name string) {
-	data, err := os.ReadFile(filepath.Join(outDir, name))
+	data, err := readIn(outDir, name)
 	if err != nil {
 		fmt.Printf("swinit: %v\n", err)
 		return
 	}
 	fmt.Printf("@@SW-BEGIN %s@@\n", name)
-	os.Stdout.Write(data)
+	if _, err = os.Stdout.Write(data); err != nil {
+		fmt.Fprintf(os.Stderr, "swinit: write %s: %v\n", name, err)
+	}
 	if len(data) > 0 && data[len(data)-1] != '\n' {
 		fmt.Println()
 	}
 	fmt.Printf("@@SW-END %s@@\n", name)
 }
 
-func cstr(b []int8) string {
-	var s strings.Builder
-	for _, c := range b {
-		if c == 0 {
-			break
-		}
-		s.WriteByte(byte(c))
+func readIn(dir, name string) (b []byte, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
 	}
-	return s.String()
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return root.ReadFile(name)
 }
 
 func systemInfo() string {
 	var b strings.Builder
-	var u syscall.Utsname
-	if err := syscall.Uname(&u); err == nil {
-		fmt.Fprintf(&b, "uname -a: %s %s %s %s %s\n", cstr(u.Sysname[:]), cstr(u.Nodename[:]), cstr(u.Release[:]), cstr(u.Version[:]), cstr(u.Machine[:]))
+	var u unix.Utsname
+	if err := unix.Uname(&u); err == nil {
+		fmt.Fprintf(&b, "uname -a: %s %s %s %s %s\n", unix.ByteSliceToString(u.Sysname[:]), unix.ByteSliceToString(u.Nodename[:]),
+			unix.ByteSliceToString(u.Release[:]), unix.ByteSliceToString(u.Version[:]), unix.ByteSliceToString(u.Machine[:]))
 	}
-	for _, f := range []string{"/proc/version", "/proc/cmdline"} {
-		if data, err := os.ReadFile(f); err == nil {
-			fmt.Fprintf(&b, "%s: %s\n", f, strings.TrimSpace(string(data)))
+	for _, f := range []string{"version", "cmdline"} {
+		if data, err := readIn("/proc", f); err == nil {
+			fmt.Fprintf(&b, "/proc/%s: %s\n", f, strings.TrimSpace(string(data)))
 		} else {
-			fmt.Fprintf(&b, "%s: %v\n", f, err)
+			fmt.Fprintf(&b, "/proc/%s: %v\n", f, err)
 		}
 	}
 	fmt.Fprintf(&b, "uid: %d\n", os.Geteuid())
@@ -339,18 +345,20 @@ func kernelConfig() string {
 	if err != nil {
 		return "kernel config: no /proc/config.gz in the guest; run-vm.sh records the booted kernel's config in host-kernel-config.txt\n"
 	}
-	defer f.Close()
-	zr, err := gzip.NewReader(f)
-	if err != nil {
-		return fmt.Sprintf("kernel config: /proc/config.gz: %v\n", err)
-	}
 	var b strings.Builder
-	b.WriteString("/proc/config.gz:\n")
-	sc := bufio.NewScanner(zr)
-	for sc.Scan() {
-		if kconfigRe.MatchString(sc.Text()) {
-			b.WriteString(sc.Text() + "\n")
+	if zr, zerr := gzip.NewReader(f); zerr != nil {
+		fmt.Fprintf(&b, "kernel config: /proc/config.gz: %v\n", zerr)
+	} else {
+		b.WriteString("/proc/config.gz:\n")
+		sc := bufio.NewScanner(zr)
+		for sc.Scan() {
+			if kconfigRe.MatchString(sc.Text()) {
+				b.WriteString(sc.Text() + "\n")
+			}
 		}
+	}
+	if err = f.Close(); err != nil {
+		fmt.Fprintf(&b, "kernel config: close /proc/config.gz: %v\n", err)
 	}
 	return b.String()
 }
@@ -369,7 +377,7 @@ func runTest(t testBinary, env []string) {
 	tmp := filepath.Join(dir, "tmp")
 	status := ""
 	defer func() { writeOut(t.name+".status", status+"\n") }()
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
+	if err := os.MkdirAll(tmp, 0o750); err != nil {
 		status = fmt.Sprintf("exit=127 seconds=0 error=%q", err.Error())
 		return
 	}
@@ -378,14 +386,18 @@ func runTest(t testBinary, env []string) {
 		status = fmt.Sprintf("exit=127 seconds=0 error=%q", err.Error())
 		return
 	}
-	defer logf.Close()
+	defer func() {
+		if cerr := logf.Close(); cerr != nil {
+			status += fmt.Sprintf(" close-log-error=%q", cerr.Error())
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(t.timeout+30)*time.Second)
 	defer cancel()
 	args := []string{"-test.v", "-test.count=1", "-test.timeout=" + strconv.Itoa(t.timeout) + "s"}
 	if t.run != "" {
 		args = append(args, "-test.run="+t.run)
 	}
-	cmd := exec.CommandContext(ctx, filepath.Join(bundleDir, t.name), args...)
+	cmd := exec.CommandContext(ctx, filepath.Join(bundleDir, t.name), args...) //nolint:gosec // the VM init runs the test binaries in the bundle
 	cmd.Dir = dir
 	cmd.Env = append([]string{"HOME=" + dir, "TMPDIR=" + tmp}, env...)
 	cmd.Stdout, cmd.Stderr = logf, logf
@@ -450,7 +462,9 @@ func checkMounts(name, dir string) {
 	var b strings.Builder
 	for _, mp := range left {
 		b.WriteString(mp + "\n")
-		syscall.Unmount(mp, syscall.MNT_DETACH)
+		if err := syscall.Unmount(mp, syscall.MNT_DETACH); err != nil {
+			fmt.Printf("swinit: unmount %s: %v\n", mp, err)
+		}
 	}
 	writeOut(name+".leftover", b.String())
 }
@@ -461,20 +475,30 @@ var (
 	logRe    = regexp.MustCompile(`^\s+(\S+\.go:\d+: .*)$`)
 )
 
-func summarize(dir string, names []string) (string, bool) {
+func summarize(dir string, names []string) (summary string, ok bool) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Sprintf("MISSING  %v\n", err), false
+	}
+	defer func() {
+		if cerr := root.Close(); cerr != nil {
+			summary += fmt.Sprintf("CLOSE    %s %v\n", dir, cerr)
+			ok = false
+		}
+	}()
 	var b strings.Builder
 	total := map[string]int{}
-	ok := true
+	ok = true
 	for _, name := range names {
 		status := "status missing"
-		if s, err := os.ReadFile(filepath.Join(dir, name+".status")); err == nil {
+		if s, err := root.ReadFile(name + ".status"); err == nil {
 			status = strings.TrimSpace(string(s))
 		}
 		fmt.Fprintf(&b, "BINARY   %s %s\n", name, status)
 		if !strings.HasPrefix(status, "exit=0 ") {
 			ok = false
 		}
-		f, err := os.Open(filepath.Join(dir, name+".log"))
+		f, err := root.Open(name + ".log")
 		if err != nil {
 			fmt.Fprintf(&b, "MISSING  %s %v\n", name, err)
 			total["MISSING"]++
@@ -512,7 +536,10 @@ func summarize(dir string, names []string) (string, bool) {
 			fmt.Fprintf(&b, "LOGERROR %s %v\n", name, err)
 			ok = false
 		}
-		f.Close()
+		if err := f.Close(); err != nil {
+			fmt.Fprintf(&b, "LOGERROR %s %v\n", name, err)
+			ok = false
+		}
 		for _, t := range order {
 			r := result[t]
 			if r == "" {
@@ -528,7 +555,7 @@ func summarize(dir string, names []string) (string, bool) {
 				ok = false
 			}
 		}
-		if data, err := os.ReadFile(filepath.Join(dir, name+".leftover")); err == nil {
+		if data, err := root.ReadFile(name + ".leftover"); err == nil {
 			for _, mp := range strings.Fields(string(data)) {
 				fmt.Fprintf(&b, "LEFTOVER %s %s\n", name, mp)
 				total["LEFTOVER"]++
@@ -564,6 +591,9 @@ func (c *cpioWriter) header(name string, mode, nlink uint32, mtime, size int64, 
 	if size < 0 || size > math.MaxUint32 {
 		return fmt.Errorf("%s: size %d does not fit a newc header", name, size)
 	}
+	if mtime < 0 || mtime > math.MaxUint32 {
+		return fmt.Errorf("%s: mtime %d does not fit a newc header", name, mtime)
+	}
 	h := fmt.Sprintf("070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X",
 		c.ino, mode, 0, 0, nlink, uint32(mtime), uint32(size), 0, 0, rdevMajor, rdevMinor, len(name)+1, 0)
 	c.ino++
@@ -583,51 +613,65 @@ func (c *cpioWriter) entry(name string, mode, nlink uint32, mtime int64, rdevMaj
 	return c.pad()
 }
 
-func (c *cpioWriter) file(name string, mode uint32, mtime, size int64, path string) error {
-	if err := c.header(name, mode, 1, mtime, size, 0, 0); err != nil {
+func (c *cpioWriter) file(name string, mode uint32, mtime, size int64, root *os.Root) (err error) {
+	if err = c.header(name, mode, 1, mtime, size, 0, 0); err != nil {
 		return err
 	}
-	f, err := os.Open(path)
+	f, err := root.Open(name)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		err = errors.Join(err, f.Close())
+	}()
 	n, err := io.Copy(c.w, f)
 	c.off += n
 	if err != nil {
 		return err
 	}
 	if n != size {
-		return fmt.Errorf("%s: copied %d bytes, want %d", path, n, size)
+		return fmt.Errorf("%s: copied %d bytes, want %d", name, n, size)
 	}
 	return c.pad()
 }
 
-func mkcpio(root, out string) error {
-	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+func mkcpio(rootDir, out string) (err error) {
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	f, err := os.OpenFile(filepath.Clean(out), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // mkcpio writes to the output path named on its command line
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			err = errors.Join(err, f.Close())
+		}
+	}()
 	c := &cpioWriter{w: bufio.NewWriterSize(f, 1<<20), ino: 1}
 	now := time.Now().Unix()
-	if err := c.entry("dev", syscall.S_IFDIR|0o755, 2, now, 0, 0, nil); err != nil {
+	if err = c.entry("dev", syscall.S_IFDIR|0o755, 2, now, 0, 0, nil); err != nil {
 		return err
 	}
-	if err := c.entry("dev/console", syscall.S_IFCHR|0o600, 1, now, 5, 1, nil); err != nil {
+	if err = c.entry("dev/console", syscall.S_IFCHR|0o600, 1, now, 5, 1, nil); err != nil {
 		return err
 	}
-	if err := c.entry("dev/null", syscall.S_IFCHR|0o666, 1, now, 1, 3, nil); err != nil {
+	if err = c.entry("dev/null", syscall.S_IFCHR|0o666, 1, now, 1, 3, nil); err != nil {
 		return err
 	}
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil || rel == "." {
-			return err
+		if rel == "." {
+			return nil
 		}
+		path := filepath.Join(rootDir, rel)
 		if rel == "dev" || strings.HasPrefix(rel, "dev/") {
 			return fmt.Errorf("%s: dev/ is generated by mkcpio", path)
 		}
@@ -641,9 +685,9 @@ func mkcpio(root, out string) error {
 		case info.IsDir():
 			return c.entry(rel, syscall.S_IFDIR|perm, 2, mtime, 0, 0, nil)
 		case info.Mode().IsRegular():
-			return c.file(rel, syscall.S_IFREG|perm, mtime, info.Size(), path)
+			return c.file(rel, syscall.S_IFREG|perm, mtime, info.Size(), root)
 		case info.Mode()&fs.ModeSymlink != 0:
-			target, err := os.Readlink(path)
+			target, err := root.Readlink(rel)
 			if err != nil {
 				return err
 			}
@@ -655,11 +699,12 @@ func mkcpio(root, out string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.entry("TRAILER!!!", 0, 1, 0, 0, 0, nil); err != nil {
+	if err = c.entry("TRAILER!!!", 0, 1, 0, 0, 0, nil); err != nil {
 		return err
 	}
-	if err := c.w.Flush(); err != nil {
+	if err = c.w.Flush(); err != nil {
 		return err
 	}
+	closed = true
 	return f.Close()
 }

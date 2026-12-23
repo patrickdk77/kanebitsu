@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -13,10 +14,17 @@ import (
 	"github.com/patrickdk77/kanebitsu/kmsplugin/wire"
 )
 
+var version = "dev"
+
 func main() {
 	configPath := flag.String("config", kmsplugin.DefaultConfigPath, "config file")
 	logLevel := flag.String("log-level", "info", "debug, info, warn or error")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
 
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
@@ -32,7 +40,7 @@ func main() {
 	}
 }
 
-func run(configPath string, log *slog.Logger) error {
+func run(configPath string, log *slog.Logger) (err error) {
 	cfg, err := kmsplugin.LoadConfig(configPath)
 	if err != nil {
 		return err
@@ -44,7 +52,9 @@ func run(configPath string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	defer deps.Close()
+	defer func() {
+		err = errors.Join(err, deps.Close())
+	}()
 
 	p, err := kmsplugin.New(kmsplugin.Options{
 		Config:      cfg,

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/patrickdk77/kanebitsu/api"
 )
@@ -61,7 +62,7 @@ func GenerateMLDSAKey(path string) (publicB64 string, err error) {
 	defer clear(der)
 	block := pem.EncodeToMemory(&pem.Block{Type: mldsaPEMType, Bytes: der})
 	defer clear(block)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(filepath.Clean(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", fmt.Errorf("mldsa: %w", err)
 	}
@@ -73,8 +74,7 @@ func GenerateMLDSAKey(path string) (publicB64 string, err error) {
 		err = cerr
 	}
 	if err != nil {
-		os.Remove(path)
-		return "", fmt.Errorf("mldsa: write %s: %w", path, err)
+		return "", errors.Join(fmt.Errorf("mldsa: write %s: %w", path, err), os.Remove(path))
 	}
 	return base64.StdEncoding.EncodeToString(key.PublicKey().Bytes()), nil
 }
@@ -88,7 +88,7 @@ func MLDSAPublicKey(keyFile string) (publicB64 string, err error) {
 }
 
 func readMLDSAKey(keyFile string) (*mldsa.PrivateKey, error) {
-	raw, err := os.ReadFile(keyFile)
+	raw, err := os.ReadFile(filepath.Clean(keyFile))
 	if err != nil {
 		return nil, fmt.Errorf("mldsa: %w", err)
 	}

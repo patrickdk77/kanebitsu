@@ -275,7 +275,7 @@ func TestReloadPendingRotation(t *testing.T) {
 	}
 
 	e.clock.Advance(time.Second)
-	if _, err := e.a.Reload(context.Background(), pod, cc.ref, []byte("one"), 3, t2.Add(time.Second)); err != nil {
+	if _, err = e.a.Reload(context.Background(), pod, cc.ref, []byte("one"), 3, t2.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	wantCalls(t, e, 1, 4)
@@ -653,7 +653,7 @@ func testTwoIdentities(t *testing.T, cc cloudCase) {
 	e.cloud.put("db", "v1", "one")
 	gate := e.gateCloud()
 	const n = 10
-	var res []chan mountResult
+	res := make([]chan mountResult, 0, 2*n)
 	for i := range n {
 		res = append(res, e.mountAsync(context.Background(), cc.pod(fmt.Sprintf("a%d", i)), cc.ref))
 		res = append(res, e.mountAsync(context.Background(), cc.otherIdent(cc.pod(fmt.Sprintf("b%d", i))), cc.ref))
@@ -746,7 +746,7 @@ func TestMountWaiterContextCancel(t *testing.T) {
 		cancel2()
 		for i, ch := range []chan mountResult{first, second} {
 			if r := <-ch; !errors.Is(r.err, context.Canceled) || r.v != nil {
-				t.Fatalf("cancelled waiter %d: got %q, %v", i, r.v, r.err)
+				t.Fatalf("canceled waiter %d: got %q, %v", i, r.v, r.err)
 			}
 		}
 		close(gate)
@@ -771,7 +771,7 @@ func TestReloadProofFetchSharedWithMount(t *testing.T) {
 		e.cloud.put("db", "v2", "two")
 		gate := e.gateCloud()
 		const n = 10
-		var res []chan mountResult
+		res := make([]chan mountResult, 0, 2*n)
 		for i := range n {
 			ch := make(chan mountResult, 1)
 			pod := cc.pod(fmt.Sprintf("r%d", i))
@@ -888,7 +888,7 @@ func TestReloadFailedCheckSparesAllowedWaiters(t *testing.T) {
 		e.clock.Advance(6 * time.Minute)
 
 		const n = 3
-		var allowed []api.PodIdentity
+		allowed := make([]api.PodIdentity, 0, n)
 		var u Update
 		for i := range n {
 			pod := cc.pod(fmt.Sprintf("a%d", i))
@@ -905,7 +905,7 @@ func TestReloadFailedCheckSparesAllowedWaiters(t *testing.T) {
 		gate := e.gateCloud()
 		first := e.reloadAsync(revoked, cc.ref, "one", read)
 		e.waitCheckWaiters(cc.key, 1)
-		var rest []chan mountResult
+		rest := make([]chan mountResult, 0, len(allowed))
 		for _, pod := range allowed {
 			rest = append(rest, e.reloadAsync(pod, cc.ref, "one", read))
 		}
@@ -994,7 +994,7 @@ func TestReloadAllowedIdentitiesShareOneCheck(t *testing.T) {
 			Provider: cc.key.Provider, Region: cc.key.Region, Account: cc.key.Account, ID: cc.key.ID,
 			Value: []byte("one"), VersionID: cc.version("v1"), ObservedAt: t0, ConfirmedAt: t0,
 		}}}
-		var pods []api.PodIdentity
+		pods := make([]api.PodIdentity, 0, n)
 		for i := range n {
 			pod := cc.pod(fmt.Sprintf("u%d", i))
 			pod.ServiceAccount = fmt.Sprintf("app%d", i)
@@ -1007,7 +1007,7 @@ func TestReloadAllowedIdentitiesShareOneCheck(t *testing.T) {
 		e.clock.Advance(10 * time.Second)
 
 		gate := e.gateCloud()
-		var res []chan mountResult
+		res := make([]chan mountResult, 0, len(pods))
 		for _, pod := range pods {
 			res = append(res, e.reloadAsync(pod, cc.ref, "one", t0.Add(time.Second)))
 		}
@@ -1149,8 +1149,9 @@ func TestUnusedEntriesEvicted(t *testing.T) {
 	mustBytes(t, got, err, "api-value")
 	e.clock.Advance(time.Second)
 
-	var ids []string
-	for _, ent := range e.a.snapshot().Entries {
+	entries := e.a.snapshot().Entries
+	ids := make([]string, 0, len(entries))
+	for _, ent := range entries {
 		ids = append(ids, ent.ID)
 	}
 	if len(ids) != 2 || strings.Contains(strings.Join(ids, ","), "idle") {
@@ -1294,7 +1295,9 @@ func TestNewWithoutPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	src.(*Agent).Close()
+	if err = src.(*Agent).Close(); err != nil {
+		t.Fatal(err)
+	}
 	certFile, keyFile, caFile := newPKI(t, "node-ca").files(t, DefaultPeerName)
 	_, err = New(context.Background(), Config{PeerService: "peers", TLSCertFile: certFile, TLSKeyFile: keyFile, TLSCAFile: caFile, Logger: discardLogger()})
 	if err == nil || !strings.Contains(err.Error(), "Namespace is required") {
@@ -1400,7 +1403,7 @@ func TestExpiredCredentialsDroppedOnStore(t *testing.T) {
 		get("u2")
 		get("u3")
 		e.a.credMu.Lock()
-		var uids []string
+		uids := make([]string, 0, len(e.a.creds))
 		for k := range e.a.creds {
 			uids = append(uids, k.PodUID)
 		}
